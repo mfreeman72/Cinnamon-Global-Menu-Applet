@@ -236,16 +236,28 @@ function iconGIcon(item) {
 // all.  MuseScore draws the icons of its menus from its own icon font, and the
 // menu it exports over D-Bus carries nothing but labels and shortcuts, so
 // without this every row of its menus would be blank.
+//
+// An application rarely names an action in one word - "Undo delete", "Copy
+// link", "Zoom to fit" - so these names are only the start: a label that is
+// none of them is matched on the actions it mentions, in FALLBACK_ACTIONS.
+// The exact names are tried first because they choose the more precise picture
+// ("Open Recent" gets the clock, not the folder).
 const FALLBACK_ICONS = {
     'new': 'document-new',
+    'new window': 'window-new',
+    'new tab': 'tab-new',
+    'new folder': 'folder-new',
     'open': 'document-open',
     'open recent': 'document-open-recent',
     'close': 'window-close',
     'save': 'document-save',
     'save as': 'document-save-as',
+    'save a copy': 'document-save-as',
     'save to cloud': 'document-save',
     'export': ['document-send', 'document-export'],
+    'import': 'document-open',
     'print': 'document-print',
+    'print preview': 'document-print-preview',
     'project properties': 'document-properties',
     'properties': 'document-properties',
     'undo': 'edit-undo',
@@ -257,7 +269,85 @@ const FALLBACK_ICONS = {
     'preferences': 'preferences-system',
     'settings': 'preferences-system',
     'fullscreen': 'view-fullscreen',
+    'full screen': 'view-fullscreen',
+    'keyboard shortcuts': 'preferences-desktop-keyboard-shortcuts',
 };
+
+// The actions an entry can name as part of a longer label, with the icons the
+// theme draws for them.  They are tried in order, and the first one a label
+// mentions wins, so "Undo delete" is an undo and not a delete: the action that
+// says what the entry does comes before the ones that only name what it works
+// on.  The words are matched whole, so "Rename" does not name "name" and
+// "Copyright" does not name "copy".
+const FALLBACK_ACTIONS = [
+    [/\bundo\b/, 'edit-undo'],
+    [/\bredo\b/, 'edit-redo'],
+    [/\bselect all\b/, 'edit-select-all'],
+    [/\bcut\b/, 'edit-cut'],
+    [/\bcopy\b/, 'edit-copy'],
+    [/\bduplicate\b/, 'edit-copy'],
+    [/\bpaste\b/, 'edit-paste'],
+    [/\b(delete|trash)\b/, 'edit-delete'],
+    [/\bremove\b/, 'list-remove'],
+    [/\bclear\b/, 'edit-clear'],
+    [/\breplace\b/, 'edit-find-replace'],
+    [/\b(find|search)\b/, 'edit-find'],
+    [/\b(exit|leave) full ?screen\b/, 'view-restore'],
+    [/\b(full ?screen|maximi[sz]e)\b/, 'view-fullscreen'],
+    [/\bzoom in\b/, 'zoom-in'],
+    [/\bzoom out\b/, 'zoom-out'],
+    [/\b(zoom to fit|fit to (window|page|screen))\b/, 'zoom-fit-best'],
+    [/\b(actual size|reset zoom|actual zoom)\b/, 'zoom-original'],
+    [/\b(refresh|reload)\b/, 'view-refresh'],
+    [/\bsave (as|a copy)\b/, 'document-save-as'],
+    [/\bsave\b/, 'document-save'],
+    [/\bprint preview\b/, 'document-print-preview'],
+    [/\bprint\b/, 'document-print'],
+    [/\bexport\b/, ['document-send', 'document-export']],
+    [/\b(import|upload)\b/, 'document-open'],
+    [/\bdownloads?\b/, 'folder-download'],
+    [/\bsend\b/, 'document-send'],
+    [/\bshare\b/, 'emblem-shared'],
+    [/\bnew folder\b/, 'folder-new'],
+    [/\b(open recent|recent|history)\b/, 'document-open-recent'],
+    [/\bopen\b/, 'document-open'],
+    [/\bnew\b/, 'document-new'],
+    [/\bclose\b/, 'window-close'],
+    [/\b(quit|exit)\b/, 'application-exit'],
+    [/\bkeyboard shortcuts\b/, 'preferences-desktop-keyboard-shortcuts'],
+    [/\b(preferences|settings|options)\b/, 'preferences-system'],
+    [/\bproperties\b/, 'document-properties'],
+    [/\babout\b/, 'help-about'],
+    [/\bhelp\b/, 'help-browser'],
+    [/\bbold\b/, 'format-text-bold'],
+    [/\bitalic\b/, 'format-text-italic'],
+    [/\bunderline\b/, 'format-text-underline'],
+    [/\bstrikethrough\b/, 'format-text-strikethrough'],
+    [/\blink\b/, 'insert-link'],
+    [/\b(image|picture|photo)\b/, 'insert-image'],
+    [/\bpage (setup|settings)\b/, 'document-page-setup'],
+    [/\b(bulleted list|bullet list|unordered list)\b/, 'view-list'],
+    [/\b(indent more|increase indent)\b/, 'format-indent-more'],
+    [/\b(indent less|decrease indent)\b/, 'format-indent-less'],
+    [/\b(check spelling|spell ?check|spelling)\b/, 'tools-check-spelling'],
+    [/\brename\b/, 'document-edit'],
+    [/\b(appearance|theme)\b/, 'preferences-desktop-theme'],
+    [/\b(check for updates|updates?)\b/, 'software-update-available'],
+    [/\bbookmarks\b/, 'user-bookmarks'],
+    [/\bbookmark\b/, 'bookmark-new'],
+    [/\bz to a\b/, 'view-sort-descending'],
+    [/\ba to z\b/, 'view-sort-ascending'],
+    [/\bsort descending\b/, 'view-sort-descending'],
+    [/\bsort\b/, 'view-sort-ascending'],
+    [/\bgo back\b/, 'go-previous'],
+    [/\bgo forward\b/, 'go-next'],
+    [/\bprevious\b/, 'go-previous'],
+    [/\bnext\b/, 'go-next'],
+    [/\b(move up|bring to front)\b/, 'go-up'],
+    [/\b(move down|send to back)\b/, 'go-down'],
+    [/\bhome\b/, 'go-home'],
+    [/\badd\b/, 'list-add'],
+];
 
 const fallbackIconCache = new Map();
 
@@ -273,11 +363,20 @@ function fallbackIconName(label) {
         .replace(/\u2026$|\.\.\.$/, '')
         .trim()
         .toLowerCase();
+
+    // The whole label names an action exactly, or - for the long labels
+    // applications write - one of the actions it mentions.
+    let names = FALLBACK_ICONS[key];
+    if (!names) {
+        const action = FALLBACK_ACTIONS.find(([pattern]) => pattern.test(key));
+        names = action ? action[1] : '';
+    }
+
     // An action may have more than one icon name: not every theme carries all
     // of them (Mint-Y has document-send but not document-export).  The
     // symbolic variant wins, so the icon is drawn in the menu's text colour
     // like the theme's own menu icons instead of in its own palette.
-    for (const base of [].concat(FALLBACK_ICONS[key] || [])) {
+    for (const base of [].concat(names || [])) {
         for (const name of [base + '-symbolic', base]) {
             if (!fallbackIconCache.has(name)) {
                 let usable = false;
