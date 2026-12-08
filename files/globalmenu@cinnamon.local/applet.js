@@ -11,7 +11,6 @@
 
 const Applet = imports.ui.applet;
 const ByteArray = imports.byteArray;
-const CheckBox = imports.ui.checkBox;
 const Cinnamon = imports.gi.Cinnamon;
 const Clutter = imports.gi.Clutter;
 const GLib = imports.gi.GLib;
@@ -751,7 +750,13 @@ var GlobalMenuPopup = class GlobalMenuPopup extends Applet.AppletPopupMenu {
         if (!this.isOpen && this._prepareOpen) {
             const prepare = this._prepareOpen;
             this._prepareOpen = null;
-            prepare();
+            // A row that cannot be built must not keep the whole menu shut: an
+            // error here used to leave the panel's menu buttons doing nothing.
+            try {
+                prepare();
+            } catch (e) {
+                logError(e, 'Global Menu: could not build the menu');
+            }
         }
 
         this._rowsLimit = this._rowsLimitForMonitor();
@@ -4221,22 +4226,38 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
             icon_name: 'open-menu-symbolic',
             opacity: 0,
         });
-        const check = new CheckBox.CheckButton(null, {}, false);
-        let iconWidth = 0;
-        let checkWidth = 0;
-
         Main.uiGroup.add_child(icon);
-        check.actor.opacity = 0;
-        Main.uiGroup.add_child(check.actor);
-        try {
-            iconWidth = icon.get_preferred_width(-1)[1];
-            checkWidth = check.actor.get_preferred_width(-1)[1];
-        } finally {
-            icon.destroy();
-            check.actor.destroy();
+        const measured = [icon];
+        const rows = [];
+
+        // The check box and the radio button are drawn by the row itself, so
+        // its own ornament is measured.  The check box class is not used: from
+        // Cinnamon 6.8 it lives in St, and imports.ui.checkBox no longer builds
+        // one, which made this call throw and left every menu of the bar closed.
+        for (const ornament of [PopupMenu.OrnamentType.CHECK,
+                PopupMenu.OrnamentType.DOT]) {
+            const item = new PopupMenu.PopupIndicatorMenuItem('');
+            item.setOrnament(ornament, false);
+            Main.uiGroup.add_child(item.actor);
+            rows.push(item.actor);
+            if (item._ornament)
+                measured.push(item._ornament);
         }
 
-        this._slotSize = Math.max(iconWidth, checkWidth, 1);
+        let size = 1;
+        try {
+            for (const actor of measured)
+                size = Math.max(size, actor.get_preferred_width(-1)[1]);
+        } finally {
+            for (const actor of rows) {
+                if (!actor.is_finalized())
+                    actor.destroy();
+            }
+            if (!icon.is_finalized())
+                icon.destroy();
+        }
+
+        this._slotSize = size;
         return this._slotSize;
     }
 
