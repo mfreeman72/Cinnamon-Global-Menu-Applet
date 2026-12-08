@@ -14,18 +14,31 @@ Requirements
 sudo apt-get install appmenu-gtk3-module  # install Ubuntu's appmenu module
 sudo apt-get install gcc libgtk-3-dev     # install compiler for building Cinnamon Global Menu Applet's libraries
 bash ./install.sh                         # install the applet
-bash ./install.sh --uninstall             # remove the applet
 ```
 
 Then put it on the panel:
 
-1. Right-click the panel → **Applets** → **Add applets to the panel**.
-2. Select **Cinnamon Global Menu** → **Add to panel**.
+1. Right-click the panel → **Applets**.
+2. Select **Cinnamon Global Menu** → **Click + to add to panel**.
 3. Right-click the panel, enable **Panel edit mode**, and drag the global menu applet to your preferred location on the panel. Don’t forget to turn off Panel edit mode before use.
 
 Right-click the applet → **Configure** for its options:
 
 The applet settings are grouped into three sections:
+
+## Uninstall
+
+Remove it from the panel:
+
+1. Right-click the panel → **Applets**.
+2. Select **Cinnamon Global Menu** → **Click - to remove from panel**.
+
+```
+sudo apt-get purge appmenu-gtk3-module  # completely remove Ubuntu's appmenu module
+sudo apt-get purge gcc libgtk-3-dev     # completely remove compiler for building Cinnamon Global Menu Applet's libraries
+sudo apt-get autoremove                 # remove compiler dependencies (WARNING: May also remove other packages if your computer thinks they aren't necessary)
+bash ./install.sh --uninstall           # remove the applet
+```
 
 **Application menu**
 
