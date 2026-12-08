@@ -40,6 +40,8 @@ sudo apt-get autoremove                 # remove compiler dependencies (WARNING:
 bash ./install.sh --uninstall           # remove the applet
 ```
 
+## Settings
+
 **Application menu**
 
 | Option | Effect |
