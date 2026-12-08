@@ -11,8 +11,10 @@ Requirements
 ## Install
 
 ```
-./install.sh              # install the applet
-./install.sh --uninstall  # remove the applet
+sudo apt-get install appmenu-gtk3-module  # install Ubuntu's appmenu module
+sudo apt-get install gcc libgtk-3-dev     # install compiler for building Cinnamon Global Menu Applet's libraries
+bash ./install.sh                         # install the applet
+bash ./install.sh --uninstall             # remove the applet
 ```
 
 Then put it on the panel:
