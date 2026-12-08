@@ -23,7 +23,7 @@ Then put it on the panel:
 
 Right-click the applet → **Configure** for its options:
 
-The applet settings are grouped into three boxes:
+The applet settings are grouped into three sections:
 
 **Application menu**
 
