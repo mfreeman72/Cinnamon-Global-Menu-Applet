@@ -1,0 +1,4528 @@
+// -*- mode: js; js-indent-level: 4; indent-tabs-mode: nil -*-
+//
+// Global Menu — a macOS-style global menu bar for the Cinnamon panel.
+//
+// The focused window's application menu is read over D-Bus (com.canonical.dbusmenu,
+// the protocol Unity and vala-panel-appmenu use) and rendered in the panel: the
+// application name in bold on the left, then the application's top level menus.
+//
+// The application pushes changes over D-Bus, so items that are added, removed,
+// greyed out, toggled or relabelled update in the panel without reopening.
+
+const Applet = imports.ui.applet;
+const ByteArray = imports.byteArray;
+const CheckBox = imports.ui.checkBox;
+const Cinnamon = imports.gi.Cinnamon;
+const Clutter = imports.gi.Clutter;
+const GLib = imports.gi.GLib;
+const Gio = imports.gi.Gio;
+const Gtk = imports.gi.Gtk;
+const Main = imports.ui.main;
+const Meta = imports.gi.Meta;
+const PopupMenu = imports.ui.popupMenu;
+const Settings = imports.ui.settings;
+const St = imports.gi.St;
+const Util = imports.misc.util;
+
+const { MenuClient } = require('./dbusmenu');
+const { GtkMenuClient } = require('./gtkmenu');
+const { Registrar } = require('./registrar');
+
+// How long to coalesce menu tree changes before touching the panel.
+const UPDATE_DELAY_MS = 30;
+
+// How long to wait before rebuilding the rows of a menu that is already open.
+// Rebuilding them tears the actors out from under the pointer while the menu is
+// being painted and hovered, which is what the GJS "paint(), a vfunc" storm
+// came from while sweeping through a large menu bar.  The wait is reset by each
+// change, so the rows are rebuilt once the application has stopped changing
+// them, rather than between every two submenus.
+const OPEN_MENU_REFILL_DELAY_MS = 300;
+
+// How long the previous application's menus stay up while the newly focused
+// one is looked up.  Its menus are published a moment after the window gets
+// the focus; taking the old ones down first is what left the panel blank.  The
+// pause is short: a program without a menu bar must not keep showing another
+// program's menus for long.
+const MENU_SWITCH_TIMEOUT_MS = 500;
+
+// How long to look for a window an activated menu entry opens, and how often.
+// The panel activates the entry over D-Bus, so the application has no user
+// event of its own: the window it opens carries an old _NET_WM_USER_TIME and
+// Muffin's focus stealing prevention leaves it behind the window the menu came
+// from.  Raising it with the panel's own timestamp gives it the place the
+// application's own menu would have given it.
+const ACTION_WINDOW_WATCH_MS = 2000;
+const ACTION_WINDOW_POLL_MS = 50;
+
+// How many windows the panel remembers the menu bar of, so returning to one of
+// them draws its bar at once instead of waiting for its menus again.
+const BAR_CACHE_MAX = 20;
+
+// How long to keep looking for the desktop window after login.  Cinnamon starts
+// its applets before Nemo has drawn the desktop, and once the session is up
+// nothing changes the focus any more, so without this the panel stayed empty
+// until the desktop was clicked.
+const STARTUP_RETRY_MS = 1000;
+const STARTUP_RETRIES = 60;
+
+// An entry that opens the application's settings.  macOS keeps it in the
+// application menu ("Settings…"), under "About".
+const PREFERENCE_LABEL = /^(preferences?|settings|options|application settings)$/i;
+
+// A hamburger menu holds every command of the application in one menu.  A menu
+// bar keeps them in File, Edit and View instead, sorted by what they do.
+const HAMBURGER_MENUS = [
+    { label: 'File', words: /\b(open|save|import|export|new|print|recent|close|load|download|upload|rename|share|attach|properties)\b/i },
+    { label: 'Edit', words: /\b(undo|redo|copy|paste|move|select|cut|search|find|delete|repeat|insert|duplicate|overwrite|write|remove|history|clear|replace|comment)\b/i },
+    { label: 'View', words: /\b(view|reload|refresh|full|screen|fullscreen|zoom|style|page|show|normal|layout|sidebar|toolbar|status|sort|columns|grid)\b/i },
+];
+
+// The entries that belong in Help.  These match the whole label rather than a
+// word in it: "Report a Problem" is help, "Show Report" is not, and a row
+// merely mentioning a release or a version usually opens the application's own
+// About window, which macOS keeps in the application menu.
+const HELP_LABELS = new RegExp('^(' + [
+    'help( contents?)?',
+    'keyboard shortcuts?', 'shortcuts', 'documentation', 'manual', 'handbook',
+    'user guide', 'getting started',
+    'online help', 'support', 'get help', 'help (on|with) .*',
+    'report (a |an )?(problem|bug|issue)',
+    'send (feedback|us feedback)', 'give feedback', 'feedback',
+    'suggest (a )?feature', 'troubleshooting',
+    'release notes', 'what(’|\')?s new', 'check for updates?',
+    'search( the)? (help|documentation)', 'visit (the )?(website|home ?page)',
+    'about this (app|application|program)',
+].join('|') + ')$', 'i');
+
+// The entries a Help menu links to: the application's community, its forums and
+// its donation page.  These are matched as words anywhere in the label, because
+// applications name them after themselves ("Lutris forums", "Join our
+// Discord", "Make a donation") rather than using one fixed wording.
+const HELP_LINK_WORDS = new RegExp('\\b(' + [
+    'forums?',
+    'donat(e|es|ed|ing|ion|ions)',
+    'discord', 'reddit', 'mastodon', 'bluesky', 'twitter', 'facebook',
+    'youtube', 'instagram', 'telegram', 'patreon', 'ko-fi',
+    'website', 'wiki', 'blogs?', 'newsletter', 'mailing list', 'community',
+    'gitter', 'irc',
+].join('|') + ')\\b', 'i');
+
+// How many recently used applications the system menu keeps, and how many recent
+// documents and network locations it lists.
+const RECENT_APPS_MAX = 6;
+const RECENT_DOCUMENTS_MAX = 10;
+const RECENT_LOCATIONS_MAX = 6;
+
+// The history of recently used applications is written after this pause.
+const RECENT_APPS_SAVE_DELAY_MS = 2000;
+
+// Recently used URIs of these schemes are network locations, not documents.
+const NETWORK_SCHEMES = ['smb', 'sftp', 'ftp', 'ftps', 'nfs', 'dav', 'davs',
+    'mtp', 'afp', 'ssh'];
+
+/**
+ * cleanLabel:
+ * Menu labels mark their mnemonic character with an underscore (dbusmenu) or
+ * an ampersand (Qt); the panel shows plain text, like macOS.  An escaped pair
+ * stands for the character itself, and an ampersand followed by a space is a
+ * plain "and", as in "Save & Close".
+ */
+function cleanLabel(label) {
+    if (typeof label !== 'string')
+        return '';
+
+    return label
+        .replace(/__/g, '\u0001')
+        .replace(/_/g, '')
+        .replace(/\u0001/g, '_')
+        .replace(/&&/g, '\u0002')
+        .replace(/&(?=\S)/g, '')
+        .replace(/\u0002/g, '&');
+}
+
+/**
+ * formatAccel:
+ * Turn a GTK accelerator ("<Primary>q") into the text shown on the right of a
+ * menu item ("Ctrl+Q").
+ */
+function formatAccel(accel) {
+    if (!accel)
+        return '';
+    try {
+        const [key, modifiers] = Gtk.accelerator_parse(accel);
+        if (!key)
+            return accel;
+        return Gtk.accelerator_get_label(key, modifiers) || accel;
+    } catch (e) {
+        return accel;
+    }
+}
+
+/**
+ * isLeafItem:
+ * An entry that runs something, rather than a separator or a menu.
+ *
+ * dbusmenu leaves the type property out for an ordinary item (Qt does), so the
+ * shape of the tree decides, not the type alone.
+ */
+function isLeafItem(item) {
+    return !!item
+        && item.type !== 'separator'
+        && item.childrenDisplay !== 'submenu'
+        && !(item.children && item.children.length);
+}
+
+/**
+ * isBlankItem:
+ * A row that would show nothing: no text and no picture of its own.
+ *
+ * Applications keep such placeholders in their menu trees (the first row of
+ * DaVinci Resolve's Help menu, and the ones its menus leave behind when an
+ * entry is switched off), and drawing them puts an empty row in the menu.
+ */
+function isBlankItem(item) {
+    if (!item || item.type === 'separator')
+        return false;
+
+    if (item.children && item.children.length)
+        return false;
+
+    return cleanLabel(item.label || '').trim() === ''
+        && !iconGIcon(item) && !item.iconName;
+}
+
+/**
+ * copyMenuItem:
+ * A copy of @item with @children, keeping what the item is.
+ *
+ * A dbusmenu item is a class instance: its label, type, visibility, shortcut
+ * and icon are getters on the prototype, filled from the properties the
+ * application published.  Object.assign copies the data but not those getters,
+ * so a menu rebuilt that way lost its label and was drawn as a blank button
+ * (Chrome's History and Help were).  Copying the property descriptors keeps
+ * the getters and the item's own data.
+ */
+function copyMenuItem(item, children) {
+    const copy = Object.create(Object.getPrototypeOf(item));
+    Object.defineProperties(copy, Object.getOwnPropertyDescriptors(item));
+    copy.children = children;
+    return copy;
+}
+
+/**
+ * iconGIcon:
+ * The image an item sends instead of the name of a theme icon.
+ *
+ * GTK applications name an icon the theme provides.  Qt applications whose
+ * icons come from their own resources - MuseScore's menus, for one - send the
+ * image itself in "icon-data": a small PNG.
+ */
+function iconGIcon(item) {
+    const data = item.iconData;
+    if (!data || data.length < 8)
+        return null;
+    if (data[0] !== 0x89 || data[1] !== 0x50 || data[2] !== 0x4e || data[3] !== 0x47)
+        return null;
+
+    try {
+        return new Gio.BytesIcon({ bytes: new GLib.Bytes(data) });
+    } catch (e) {
+        return null;
+    }
+}
+
+// Entries that only name an action, for applications that publish no icons at
+// all.  MuseScore draws the icons of its menus from its own icon font, and the
+// menu it exports over D-Bus carries nothing but labels and shortcuts, so
+// without this every row of its menus would be blank.
+const FALLBACK_ICONS = {
+    'new': 'document-new',
+    'open': 'document-open',
+    'open recent': 'document-open-recent',
+    'close': 'window-close',
+    'save': 'document-save',
+    'save as': 'document-save-as',
+    'save to cloud': 'document-save',
+    'export': ['document-send', 'document-export'],
+    'print': 'document-print',
+    'project properties': 'document-properties',
+    'properties': 'document-properties',
+    'undo': 'edit-undo',
+    'redo': 'edit-redo',
+    'cut': 'edit-cut',
+    'copy': 'edit-copy',
+    'paste': 'edit-paste',
+    'find': 'edit-find',
+    'preferences': 'preferences-system',
+    'settings': 'preferences-system',
+    'fullscreen': 'view-fullscreen',
+};
+
+const fallbackIconCache = new Map();
+
+/**
+ * fallbackIconName:
+ * The icon theme's picture of an action an entry only names.
+ *
+ * Returns an empty string for a label that names nothing common, and for an
+ * icon the theme does not have, so a row never asks St for a missing icon.
+ */
+function fallbackIconName(label) {
+    const key = cleanLabel(label || '')
+        .replace(/\u2026$|\.\.\.$/, '')
+        .trim()
+        .toLowerCase();
+    // An action may have more than one icon name: not every theme carries all
+    // of them (Mint-Y has document-send but not document-export).  The
+    // symbolic variant wins, so the icon is drawn in the menu's text colour
+    // like the theme's own menu icons instead of in its own palette.
+    for (const base of [].concat(FALLBACK_ICONS[key] || [])) {
+        for (const name of [base + '-symbolic', base]) {
+            if (!fallbackIconCache.has(name)) {
+                let usable = false;
+                try {
+                    usable = Gtk.IconTheme.get_default().has_icon(name);
+                } catch (e) {
+                    usable = false;
+                }
+                fallbackIconCache.set(name, usable);
+            }
+
+            if (fallbackIconCache.get(name))
+                return name;
+        }
+    }
+
+    return '';
+}
+
+/**
+ * menuHasIcons:
+ * Whether any row of a menu tree sends an icon of its own.
+ */
+function menuHasIcons(item) {
+    if (item.iconName || item.iconData)
+        return true;
+
+    return (item.children || []).some(child => menuHasIcons(child));
+}
+
+/**
+ * isAboutItem:
+ * An entry that opens the application's "About" window.
+ */
+function isAboutItem(item) {
+    return /\babout\b/i.test(cleanLabel(item.label || ''));
+}
+
+/**
+ * isQuitItem:
+ * A menu entry that ends the application: "Quit" and "Exit".  The menu
+ * clients do not keep action names in the tree they build, so the label is
+ * what we have to go by.
+ *
+ * "Close" is not one of them.  It closes a window or a document, which is not
+ * the same thing: LibreOffice's File → Close closes the document and goes back
+ * to the Start Center, while its Quit ends the whole program.  A Close entry
+ * stays where the application put it unless the application has no Quit or Exit
+ * at all (see _liftsQuitItem).
+ */
+function isQuitItem(item) {
+    return isLeafItem(item)
+        && /\b(quit|exit)\b/i.test(cleanLabel(item.label || ''));
+}
+
+/**
+ * isCloseItem:
+ * An entry that closes the window or the document, which is not the same thing
+ * as quitting the application: LibreOffice's File → Close returns to the Start
+ * Center, while its Quit ends LibreOffice.
+ */
+function isCloseItem(item) {
+    return isLeafItem(item)
+        && /\bclose\b/i.test(cleanLabel(item.label || ''));
+}
+
+/**
+ * isPreferenceItem:
+ * An entry that opens the application's settings, in the forms applications
+ * label it: "Preferences", "Settings", "Options" or "Application Settings".
+ * A menu with the same name is not one: it only groups other entries.
+ */
+function isPreferenceItem(item) {
+    if (!isLeafItem(item))
+        return false;
+
+    const label = cleanLabel(item.label || '').replace(/\s*(…|\.\.\.)\s*$/, '').trim();
+    return PREFERENCE_LABEL.test(label);
+}
+
+/**
+ * isTitleMenuLabel:
+ * Whether @label names the application @name, which is what the menu an
+ * application exports for itself is called.
+ *
+ * The panel's name for a window can carry more than the program: a window the
+ * window tracker could not match to a desktop file is named after its title,
+ * so "DaVinci Resolve - New Project 1" stands for the "DaVinci Resolve" menu.
+ * The menu's own name has to be a prefix of it, ending at a word boundary.
+ */
+function isTitleMenuLabel(label, name) {
+    const clean = cleanLabel(label || '').trim().toLowerCase();
+    if (!clean || clean.length < 3 || !name)
+        return false;
+
+    if (clean === name)
+        return true;
+
+    if (name.indexOf(clean) !== 0)
+        return false;
+
+    return !/[a-z0-9]/.test(name.charAt(clean.length));
+}
+
+/**
+ * isHelpItem:
+ * The entry that opens the application's help.  It is not a menu of its own,
+ * so an application without a Help menu (a header bar menu, among them) gets
+ * one built around it.
+ */
+function isHelpItem(item) {
+    if (!isLeafItem(item))
+        return false;
+
+    const label = cleanLabel(item.label || '').replace(/\s*(…|\.\.\.)\s*$/, '').trim();
+    return /^help$/i.test(label);
+}
+
+/**
+ * isHelpContentItem:
+ * An entry that belongs in Help rather than among the application's commands:
+ * the list of keyboard shortcuts, the program's documentation and the other
+ * entries a Help menu holds, which header bar applications keep in their
+ * hamburger menu.  macOS keeps them in Help.
+ */
+function isHelpContentItem(item) {
+    if (!isLeafItem(item) || isAboutItem(item) || isPreferenceItem(item))
+        return false;
+
+    const label = cleanLabel(item.label || '').replace(/\s*(…|\.\.\.)\s*$/, '').trim();
+    return HELP_LABELS.test(label) || HELP_LINK_WORDS.test(label);
+}
+
+/**
+ * hamburgerMenuLabel:
+ * The menu of a menu bar a row of a hamburger menu belongs in, or an empty
+ * string when its label names none of them.
+ */
+function hamburgerMenuLabel(item) {
+    if (!item || !item.label)
+        return '';
+
+    const label = cleanLabel(item.label);
+    for (const menu of HAMBURGER_MENUS) {
+        if (menu.words.test(label))
+            return menu.label;
+    }
+
+    return '';
+}
+
+/**
+ * wmClassTokens:
+ * The words of a window class that can name a program: "Free" and "desktop"
+ * say nothing, "freebuff" names the desktop file.
+ */
+function wmClassTokens(wmClass) {
+    const generic = new Set(['desktop', 'server', 'client', 'application',
+        'app', 'default', 'window', 'gtk', 'x11', 'xorg', 'electron', 'chromium']);
+
+    return (wmClass || '').toLowerCase().split(/[-_.]+/)
+        .filter(token => token.length >= 4 && !generic.has(token));
+}
+
+/**
+ * ClickOnlyMenuManager:
+ * A PopupMenuManager that opens a menu only when its own button is clicked.
+ *
+ * The stock manager switches to whichever menu the pointer moves over while a
+ * menu is open, which is how a menu bar behaves but not how panel applets do:
+ * their menus open on a click and close on the next one.
+ */
+var ClickOnlyMenuManager = class ClickOnlyMenuManager extends PopupMenu.PopupMenuManager {
+    addMenu(menu, position) {
+        super.addMenu(menu, position);
+
+        const source = menu.sourceActor;
+        if (!source)
+            return;
+
+        // PopupMenuManager._onMenuSourceEnter is connected to both of these.
+        this._signals.disconnect('enter-event', source);
+        this._signals.disconnect('key-focus-in', source);
+    }
+
+    /**
+     * _onEventCapture:
+     * A click on another of the applet's buttons while a menu is open.
+     *
+     * The stock manager swallows the press that closes the menu, and a menu
+     * blocks the panel's motion and enter events while it is open, so the
+     * button the click landed on ends up with neither a press nor a hover
+     * state.  St.Button only reports a click when it is hovered at release,
+     * which made a panel button answer nothing until the pointer left the
+     * panel and came back.  Close the menu, restore the buttons' hover state,
+     * and let the press through: that button opens its own menu right away.
+     */
+    _onEventCapture(actor, event) {
+        if (this._isButtonPressOutsideMenu(event)) {
+            this._closeMenu();
+            if (this._owner && this._owner._syncButtonHover)
+                this._owner._syncButtonHover();
+            return false;
+        }
+
+        return super._onEventCapture(actor, event);
+    }
+
+    _isButtonPressOutsideMenu(event) {
+        if (!this.grabbed || this._didPop || !this._activeMenu
+                || this._activeMenu.passEvents)
+            return false;
+
+        if (event.type() !== Clutter.EventType.BUTTON_PRESS
+                || event.get_button() !== Clutter.BUTTON_PRIMARY)
+            return false;
+
+        const source = event.get_source();
+        if (!source || this._activeMenuContains(source))
+            return false;
+
+        return this._isOwnerButton(source);
+    }
+
+    _isOwnerButton(source) {
+        const owner = this._owner;
+        if (!owner)
+            return false;
+
+        const buttons = [owner._systemButton, owner._appButton]
+            .concat(owner._buttons || []);
+        return buttons.some(button => button && !button.is_finalized()
+            && (button === source || button.contains(source)));
+    }
+};
+
+function windowXid(win) {
+    if (!win)
+        return 0;
+    try {
+        return win.get_xwindow ? (win.get_xwindow() >>> 0) : 0;
+    } catch (e) {
+        return 0;
+    }
+}
+
+/**
+ * ignoreKey:
+ * A program name as the list of ignored applications compares it: letters and
+ * digits only, in lowercase.  "Theme Roller" and "theme-roller" both become
+ * "themeroller".
+ */
+function ignoreKey(text) {
+    return (text || '').toLowerCase().replace(/[^a-z0-9\u0080-\uffff]+/g, '');
+}
+
+/**
+ * ignoreKeys:
+ * The programs in the "Applications to leave alone" setting, one name per
+ * comma or line.
+ */
+function ignoreKeys(setting) {
+    const keys = new Set();
+    for (const entry of String(setting || '').split(/[,\n]/)) {
+        const key = ignoreKey(entry);
+        if (key)
+            keys.add(key);
+    }
+    return keys;
+}
+
+function isAppWindow(win) {
+    if (!win)
+        return false;
+
+    const type = win.get_window_type();
+    return type === Meta.WindowType.NORMAL
+        || type === Meta.WindowType.DIALOG
+        || type === Meta.WindowType.MODAL_DIALOG;
+}
+
+/**
+ * GlobalMenuPopup:
+ * A menu of the menu bar.
+ *
+ * It is an Applet.AppletPopupMenu rather than a plain PopupMenu, so that it is
+ * exactly the kind of menu the other panel applets show: extensions that style
+ * or decorate applet menus treat it the same way (BlurCinnamon, for one, blurs
+ * AppletPopupMenu instances, so the application's menus get the same blurred
+ * background as every other panel menu).  A stand-in launcher is passed so the
+ * menu opens from its own button and does not put the whole applet into the
+ * "checked" state.
+ *
+ * A menu bar can hold more entries than the monitor has room for: a long File
+ * menu, a hamburger menu with every command in it.  Cinnamon makes a submenu
+ * scroll but only caps the height of a top level menu, which leaves the rows
+ * past the bottom of the screen out of reach.  The rows therefore live in a
+ * PopupMenuSection inside an St.ScrollView that is a child of the menu's own
+ * box, the way the Unified Tray applet does it: the box keeps drawing the
+ * menu's background, border and rounding (so themes and the blur extension
+ * see the menu they know), the scroll view is capped at the height the monitor
+ * leaves, and a menu that fits shows no scroll bar at all.
+ */
+var GlobalMenuPopup = class GlobalMenuPopup extends Applet.AppletPopupMenu {
+    _init(sourceActor, orientation) {
+        super._init({ actor: sourceActor }, orientation);
+
+        // The stock menu puts the box of rows straight into the menu actor, and
+        // caps only the actor: the rows past that cap are laid out past the
+        // menu's own edge.  The rows go into a section inside an St.ScrollView
+        // that is a child of the menu's box instead, the way the Unified Tray
+        // applet does it.  The box keeps drawing the menu's background, border
+        // and rounding, so themes and the blur extension see the menu they
+        // know, and the scroll bar is drawn inside it.
+        this._section = new PopupMenu.PopupMenuSection();
+        this._scrollView = new St.ScrollView({
+            style_class: 'globalmenu-menu-scroll vfade',
+            x_fill: true,
+            y_fill: false,
+            y_align: St.Align.START,
+        });
+
+        // The bar is turned on only while the rows do not fit (see
+        // _syncScrollbar): an automatic bar always reserves its width.
+        this._scrollView.set_policy(St.PolicyType.NEVER, St.PolicyType.NEVER);
+        this._scrollView.add_actor(this._section.actor);
+        this.addActor(this._scrollView);
+
+        // A row of the section closes the menu it is in, as a row of the stock
+        // menu does; the section only knows about its own rows.
+        this._section.connect('activate', () => {
+            if (this.isOpen)
+                this.close(true);
+        });
+
+        // What fills the menu before it opens, or null when its rows are
+        // already there (see _queuePopulate).
+        this._prepareOpen = null;
+        this._rowsLimit = 0;      // height the rows may take, in device pixels
+        this._scrollSyncId = 0;
+
+        // StScrollbar turns motion events off while its handle is dragged, which
+        // the menu manager mistakes for the pointer leaving the menu; the
+        // submenus let the menu's event handling through for the duration, and
+        // so does this one.
+        const vscroll = this._scrollView.get_vscroll_bar();
+        vscroll.connect('scroll-start', () => {
+            this.passEvents = true;
+        });
+        vscroll.connect('scroll-stop', () => {
+            this.passEvents = false;
+        });
+    }
+
+    /**
+     * open:
+     * Fill the menu with the application's rows, then cap how tall they may be.
+     *
+     * An application's menu bar can hold well over a thousand rows (DaVinci
+     * Resolve's does), and building them all whenever the application reports a
+     * change would hold the panel up for seconds.  Each menu is built when it is
+     * opened instead, and only when what it shows has changed.
+     */
+    open(animate) {
+        if (!this.isOpen && this._prepareOpen) {
+            const prepare = this._prepareOpen;
+            this._prepareOpen = null;
+            prepare();
+        }
+
+        this._rowsLimit = this._rowsLimitForMonitor();
+        this._scrollView.style = 'max-height: '
+            + Math.floor(this._rowsLimit / global.ui_scale) + 'px;';
+        this._syncScrollbar();
+
+        super.open(animate);
+    }
+
+    /**
+     * _rowsLimitForMonitor:
+     * How tall the rows of the menu may be where the applet is.
+     *
+     * The scroll view is capped rather than the menu: the menu is then as tall
+     * as its rows up to this limit, and Cinnamon places it inside the monitor,
+     * instead of giving it the height of every row and hanging its top above
+     * the screen.
+     */
+    _rowsLimitForMonitor() {
+        if (!this.sourceActor || this.sourceActor.is_finalized())
+            return 0;
+
+        const monitor = Main.layoutManager.findMonitorForActor(this.sourceActor);
+        let height = monitor.height;
+
+        for (const panel of Main.panelManager.getPanelsInMonitor(monitor.index)) {
+            if (panel.panelPosition === PopupMenu.PanelLoc.top
+                    || panel.panelPosition === PopupMenu.PanelLoc.bottom)
+                height -= panel.actor.height;
+        }
+
+        // The menu draws its border, padding and rounding around the rows, and
+        // its shadow below them.
+        const node = this.box.get_theme_node();
+        for (const side of [St.Side.TOP, St.Side.BOTTOM])
+            height -= node.get_border_width(side) + node.get_padding(side);
+
+        height -= 32 * global.ui_scale;
+        return Math.max(0, Math.floor(height));
+    }
+
+    /**
+     * _syncScrollbar:
+     * Show the bar while the rows are taller than the menu may be.
+     */
+    _syncScrollbar() {
+        if (!this._scrollView || this.actor.is_finalized())
+            return;
+
+        const [, natural] = this._section.actor.get_preferred_height(-1);
+        const policy = this._rowsLimit > 0 && natural > this._rowsLimit
+            ? St.PolicyType.AUTOMATIC
+            : St.PolicyType.NEVER;
+
+        if (this._scrollView.vscrollbar_policy !== policy)
+            this._scrollView.set_policy(St.PolicyType.NEVER, policy);
+    }
+
+    /**
+     * scheduleScrollbarSync:
+     * Look at the height of the rows again once the next layout has happened.
+     *
+     * Opening or closing a submenu changes it, so the menu may need its bar
+     * then, or not any more.
+     */
+    scheduleScrollbarSync() {
+        if (this._scrollSyncId)
+            return;
+
+        this._scrollSyncId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            this._scrollSyncId = 0;
+            if (!this.actor.is_finalized())
+                this._syncScrollbar();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+};
+
+var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
+    constructor(metadata, orientation, panelHeight, instanceId) {
+        super(orientation, panelHeight, instanceId);
+
+        this.metadata = metadata;
+        this._panelOrientation = orientation;
+        // The size that matches the panel, which the setting falls back to.
+        this._panelIconSize = Math.max(12, Math.round(panelHeight * 0.55));
+        this._iconSize = this._panelIconSize;
+        this._slotSize = 0;          // leading icon column of the menus
+        this._appHasIcons = true;    // the application sends icons of its own
+
+        this._menusManager = null;  // manager for every menu of the applet
+        this._menus = [];           // PopupMenus of the current application
+        this._menusClient = null;   // the client those menus were built from
+        this._barCache = new Map();  // window id -> the labels of its bar
+        this._pendingWindow = null;  // window whose name waits for its menus
+        this._buttons = [];         // matching panel buttons
+        this._menuSignatures = [];  // what each menu's rows were last built from
+        this._client = null;        // MenuClient of the focused window
+        this._menuSignature = '';   // what the panel currently shows
+        this._switchId = 0;          // timer that ends a menu switch
+        this._switchToken = 0;       // lookup the switch belongs to
+        this._switchPending = false; // the previous menus are still up
+        this._startupId = 0;         // timer looking for the desktop at login
+        this._startupAttempts = 0;
+        this._optionsFallback = null;  // used when a menu bar turns out empty
+        this._window = null;
+        this._app = null;
+        this._appNameText = '';
+        this._appMenuHasQuit = false;
+        this._quitAccel = '';         // keybinding of the entry the panel's Quit replaces
+        this._appQuitsThroughClose = false; // no Quit/Exit: its Close stands in for one
+        this._resubscribed = false;   // menu model came back empty once
+        this._menuOwnerWindow = null; // window the panel's menus come from
+        this._menuOwnerAppName = '';  // and the application it belongs to
+        this._inactive = false;       // menus greyed out (a dialog has focus)
+        this._menuIsOptions = false;  // the menus came from a hamburger button
+        this._aboutItems = [];        // "About ..." entries, shown in the app menu
+        this._aboutLabels = '';
+        this._preferenceItems = [];   // settings entries, shown in the app menu
+        this._preferenceLabels = '';
+        this._titleHost = null;       // the title menu the application exports
+        this._titleHostSignature = '';
+        this._systemMenu = null;       // the system menu at the far left
+        this._systemButton = null;
+        this._recentApps = [];        // applications used recently
+        this._recentAppsSaveId = 0;
+        this._recentManager = null;
+        this._privacySettings = null;
+        this._appNames = new Map();   // window id -> application name
+        this._desktopNames = new Map(); // window class -> name from its desktop file
+        this._updateId = 0;
+        this._lookupToken = 0;
+        this._actionWatchId = 0;     // timer raising a window a menu entry opened
+        this._desktopFallback = false; // the desktop's menus stand in for a window
+        this._appMenuEmpty = true;
+        this._preloadAdded = false;    // this instance put the GTK4 library in the environment
+
+        this.settings = new Settings.AppletSettings(this, metadata.uuid, instanceId);
+        this.settings.bind('show-app-name', 'showAppName', () => this._onAppMenuSettingChanged());
+        this.settings.bind('bold-app-name', 'boldAppName', () => this._syncAppearance());
+        this.settings.bind('show-app-icon', 'showAppIcon', () => this._onAppMenuSettingChanged());
+        this.settings.bind('app-icon-in-system-menu', 'appIconInSystemMenu',
+            () => this._syncAppearance());
+        this.settings.bind('icon-size', 'iconSize', () => this._syncIconSize());
+        this.settings.bind('show-system-menu', 'showSystemMenu', () => this._syncAppearance());
+        this.settings.bind('system-menu-icon', 'systemMenuIcon', () => this._syncAppearance());
+        this.settings.bind('software-manager-command', 'softwareManagerCommand', () => {});
+        this.settings.bind('ignored-apps', 'ignoredApps', () => {
+            this._writeIgnoredApps();
+            this._onFocusChanged();
+        });
+
+        // The GTK modules read the list from a file next to themselves; write
+        // the current one now as well, so a stale list never survives a reload.
+        this._writeIgnoredApps();
+
+        this._loadRecentApps();
+        this._enableGtk4Preload();
+
+        this._registrar = new Registrar();
+        this._registrar.start();
+
+        // The size the icons get before the panel lays them out.
+        this._syncIconSize();
+
+        this._buildUI();
+        this._syncButtonsReactive();
+
+        this._focusId = global.display.connect('notify::focus-window', () => this._onFocusChanged());
+        this._editModeId = global.settings.connect('changed::panel-edit-mode',
+            () => this._onEditModeChanged());
+
+        this._onFocusChanged();
+    }
+
+    // ---------------------------------------------------------------------
+    // Panel UI
+    // ---------------------------------------------------------------------
+
+    _buildUI() {
+        this.actor.add_style_class_name('globalmenu');
+
+        // The panel draws its applet highlight from the "applet-box" class, and
+        // it covers the whole applet.  Only the menu under the pointer should
+        // be highlighted, so the class is taken off the applet and put on the
+        // menu buttons instead (see stylesheet.css).
+        this.actor.remove_style_class_name('applet-box');
+
+        // The system menu comes first, ahead of the application name, where
+        // macOS keeps it.
+        this._systemButton = new St.Button({
+            style_class: 'globalmenu-system-button applet-box',
+            reactive: true,
+            can_focus: true,
+            track_hover: true,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._systemIcon = new St.Icon(Object.assign({
+            style_class: 'globalmenu-system-icon',
+            icon_size: this._iconSize,
+        }, this._systemIconValue()));
+        this._systemButton.set_child(this._systemIcon);
+        this._systemButton.set_alignment(St.Align.MIDDLE, St.Align.MIDDLE);
+        this._systemButton.connect('clicked', () => this._toggleSystemMenu());
+        this.actor.add(this._systemButton, { y_fill: true });
+
+        this._appButton = new St.Button({
+            // The theme's "applet-box" class gives the button the panel's own
+            // hover highlight; that is why the applet itself no longer needs one.
+            style_class: 'globalmenu-app-button applet-box',
+            reactive: true,
+            can_focus: true,
+            track_hover: true,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._appButton.connect('clicked', () => this._toggleAppMenu());
+
+        this._appBox = new St.BoxLayout({
+            style_class: 'globalmenu-app',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._appIcon = new St.Icon({
+            style_class: 'globalmenu-app-icon',
+            icon_size: this._iconSize,
+            visible: false,
+        });
+        // The icon of the application in focus, or null.  St keeps the last
+        // gicon when it is set to null again, so the icon the panel should show
+        // is remembered here and the actor is hidden when there is none.
+        this._appIconGIcon = null;
+        this._appLabel = new St.Label({
+            style_class: 'globalmenu-app-name',
+            y_align: Clutter.ActorAlign.CENTER,
+            text: '',
+        });
+        this._appBox.add(this._appIcon, { y_fill: false, y_align: St.Align.MIDDLE });
+        this._appBox.add(this._appLabel, { y_fill: false, y_align: St.Align.MIDDLE });
+        this._appButton.set_child(this._appBox);
+        // The buttons fill the applet's height and get their padding from the
+        // theme, the way an applet box does; the highlighted area is then the
+        // same size and shape as the highlight of every other panel applet.
+        // St.Button is a St.Bin, and a Bin centres its child through its own
+        // alignment, not through the child's: without this the text sits on the
+        // bottom edge of the panel.
+        this._appButton.set_alignment(St.Align.MIDDLE, St.Align.MIDDLE);
+        this.actor.add(this._appButton, { y_fill: true });
+
+        // No y_align here: the box fills the applet's height so its buttons can
+        // span the panel, like an applet box does, and their theme highlight is
+        // the full panel height instead of a small strip around the text.
+        this._menubar = new St.BoxLayout({
+            style_class: 'globalmenu-menubar',
+        });
+        this.actor.add(this._menubar, { y_fill: true });
+
+        // One manager for every menu of the applet: the system menu, the
+        // application menu and the window's menus.  A manager takes the applet's
+        // modal grab while a menu is open, so two of them would fight over it.
+        this._menusManager = new ClickOnlyMenuManager(this);
+
+        this._systemMenu = new GlobalMenuPopup(this._systemButton, this._panelOrientation);
+        this._menusManager.addMenu(this._systemMenu);
+        this._systemMenu.connect('open-state-changed', (menu, open) => {
+            if (open) {
+                this._systemButton.add_style_class_name('globalmenu-open');
+            } else {
+                this._systemButton.remove_style_class_name('globalmenu-open');
+                this._syncButtonHover();
+            }
+        });
+
+        // The application name has a small menu of its own, like the application
+        // menu on the left of the macOS menu bar.
+        this._appMenu = new GlobalMenuPopup(this._appButton, this._panelOrientation);
+        this._menusManager.addMenu(this._appMenu);
+        this._appMenu.connect('open-state-changed', (menu, open) => {
+            if (open) {
+                this._appButton.add_style_class_name('globalmenu-open');
+            } else {
+                this._appButton.remove_style_class_name('globalmenu-open');
+                this._syncButtonHover();
+            }
+        });
+
+        this._buildAppMenu();
+        this._syncAppearance();
+    }
+
+    /**
+     * _appMenuShown:
+     * Whether the Title menu can be opened at all.
+     *
+     * It opens from the application button, which the panel hides when neither
+     * the application name nor its icon is shown, and when there is no name to
+     * show.  The entries the Title menu holds (About, the preferences and Quit)
+     * are only taken out of the application's own menus while it is there to
+     * hold them; otherwise they stay where the application put them, so they
+     * can still be reached.
+     */
+    _appMenuShown() {
+        return this._appNameText !== ''
+            && !!(this.showAppName || this.showAppIcon);
+    }
+
+    /**
+     * _liftsAppEntries:
+     * Whether the entries the Title menu holds are lifted out of the menus the
+     * application put them in.
+     *
+     * They are only lifted into a Title menu the panel builds itself.  An
+     * application that exports a title menu of its own already keeps them
+     * together, so they stay where it put them.
+     */
+    _liftsAppEntries() {
+        return this._appMenuShown() && !this._titleHost;
+    }
+
+    /**
+     * _liftsQuitItem:
+     * Whether @item is left out of its menu for the Title menu's Quit.
+     *
+     * Quit and Exit always are.  A Close is too when the application has no
+     * Quit or Exit of its own (see _syncQuitItem), because then closing its
+     * windows is how it quits.  Otherwise the Close stays where the
+     * application put it, since closing a document is not quitting the
+     * program: LibreOffice keeps File → Close next to the Title menu's Quit.
+     */
+    _liftsQuitItem(item) {
+        return isQuitItem(item)
+            || (this._appQuitsThroughClose && isCloseItem(item));
+    }
+
+    /**
+     * _findTitleHost:
+     * The menu the application exports as its own title menu, or null.
+     *
+     * Applications that follow the macOS menu order - DaVinci Resolve, and Qt
+     * and KDE programs like it - put a menu named after themselves at the left
+     * end of their menu bar, holding About, the settings and Quit.  That is the
+     * Title menu, so the panel shows it there rather than building a second one
+     * next to it.
+     */
+    _findTitleHost(items) {
+        if (!this._appMenuShown() || this._desktopFallback || !this._appNameText)
+            return null;
+
+        const name = cleanLabel(this._appNameText).trim().toLowerCase();
+        if (!name)
+            return null;
+
+        // dbusmenu leaves the type out for a submenu, so the shape of the entry
+        // decides what it is: only separators carry a type of their own.
+        const host = items.find(item => item.type !== 'separator' && item.children
+            && item.children.length > 0 && isTitleMenuLabel(item.label, name));
+
+        // A menu named after the application is only its title menu when it
+        // holds what a title menu holds.  Anything else of that name (a menu of
+        // the program's own windows, say) stays in the menu bar.
+        if (!host || !(host.children || []).some(child => child.visible
+                && (isAboutItem(child) || isPreferenceItem(child) || isQuitItem(child))))
+            return null;
+
+        return host;
+    }
+
+    /**
+     * _applyTitleHostName:
+     * Show the application by the name of the title menu it exports.
+     *
+     * A window the window tracker could not match to a desktop file is named
+     * after its title, which carries the document or project as well
+     * ("DaVinci Resolve - New Project 1").  The menu the application exports
+     * for itself carries its name alone, and that is the name the panel shows.
+     */
+    _applyTitleHostName() {
+        if (!this._titleHost)
+            return;
+
+        const label = cleanLabel(this._titleHost.label || '').trim();
+        if (!label || label === this._appNameText)
+            return;
+
+        this._appNameText = label;
+        this._appLabel.set_text(label);
+        this.set_applet_tooltip(label);
+        this._buildAppMenu();
+    }
+
+    /**
+     * _onAppMenuSettingChanged:
+     * The name or the icon of the application was turned on or off.
+     *
+     * That decides whether the Title menu is there, and with it whether the
+     * entries it holds are lifted out of the application's menus.  The menus
+     * are filtered by that, which the tree signature does not cover, so they
+     * are built again.
+     */
+    _onAppMenuSettingChanged() {
+        this._syncAppearance();
+        this._buildAppMenu();
+        this._menuSignature = '';
+        this._scheduleUpdate();
+    }
+
+    _buildAppMenu() {
+        this._appMenu.removeAll();
+
+        // Quit closes the application's windows; for the desktop menus there is
+        // no application to quit, so that entry is left out.  Without a Title
+        // menu to hold it, the entry stays in the menu the application put it
+        // in (File, usually).
+        this._appMenuHasQuit = this._window != null && !this._desktopFallback
+            && this._appMenuShown() && !this._titleHost;
+        this._appMenuEmpty = true;
+
+        if (!this._window)
+            return;
+
+        // The application brings its own title menu: it already holds About,
+        // the settings and Quit, so the panel's own entries are added to it
+        // instead of to a second menu of the same name.
+        if (this._titleHost) {
+            this._buildAppMenuFromTitleHost(this._titleHost);
+            return;
+        }
+
+        // The menu is built in groups - About, the settings, the window
+        // controls and Quit - with a separator between each pair, as macOS
+        // separates them.
+        let any = false;
+        let pendingSeparator = false;
+
+        const add = item => {
+            if (pendingSeparator && any)
+                this._appMenu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+            pendingSeparator = false;
+            any = true;
+            this._appMenu.addMenuItem(item);
+        };
+        const groupStart = () => {
+            pendingSeparator = any;
+        };
+        const addEntry = (label, activate, accel) => {
+            add(this._createAppEntry(label, activate, false, accel));
+        };
+
+        // "About ..." entries are lifted out of the menus they live in
+        // (usually Help, or the hamburger menu) to the top of the application
+        // menu.
+        for (const item of this._aboutItems) {
+            item.__client = this._client;
+            addEntry(this._aboutLabel(item.label), () => this._activateItem(item),
+                item.accel);
+        }
+
+        // The preferences follow it, as macOS keeps "Settings…" under "About".
+        groupStart();
+        for (const item of this._preferenceItems) {
+            item.__client = this._client;
+            addEntry(cleanLabel(item.label), () => this._activateItem(item),
+                item.accel);
+        }
+
+        // Window controls come next, under the settings, as in macOS.
+        if (this._canMinimizeApplication()) {
+            groupStart();
+            addEntry(this._appNameText ? `Minimize ${this._appNameText}` : 'Minimize',
+                () => this._minimizeApplication());
+            addEntry('Minimize Others', () => this._minimizeOtherApplications());
+            addEntry('Show All', () => this._showAllWindows());
+        }
+
+        if (this._appMenuHasQuit) {
+            groupStart();
+            addEntry(this._appNameText ? `Quit ${this._appNameText}` : 'Quit Application',
+                () => this._quitApplication(), this._quitAccel);
+        }
+
+        this._appMenuEmpty = !any;
+    }
+
+    /**
+     * _buildAppMenuFromTitleHost:
+     * The Title menu, taken from the title menu the application exports.
+     *
+     * Its rows are the application's own, so About, the settings and Quit stay
+     * as the application serves them; the window controls the panel adds go
+     * between them and Quit, where macOS puts them.
+     */
+    _buildAppMenuFromTitleHost(host) {
+        const visible = (host.children || []).filter(child => child.visible
+            && !isBlankItem(child));
+        const quitAt = this._lastQuitIndex(visible);
+        const rows = this._trimSeparators(visible.slice(0, quitAt));
+        const quitRows = this._trimSeparators(visible.slice(quitAt));
+        const iconColumn = this._usesIconColumn(host);
+
+        let any = false;
+        const addRow = child => {
+            child.__client = this._client;
+            const item = this._createShellItem(child, false, iconColumn);
+            if (!item)
+                return;
+            // PopupIndicatorMenuItem has no setLabel; its text is its own
+            // St.Label.
+            if (isAboutItem(child) && item.label && item.label.set_text)
+                item.label.set_text(this._aboutLabel(child.label));
+            this._appMenu.addMenuItem(item);
+            any = true;
+        };
+        const addEntry = (label, activate) => {
+            this._appMenu.addMenuItem(this._createAppEntry(label, activate, iconColumn));
+            any = true;
+        };
+        const groupStart = () => {
+            if (any)
+                this._appMenu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        };
+
+        for (const child of rows)
+            addRow(child);
+
+        if (this._canMinimizeApplication()) {
+            groupStart();
+            addEntry(this._appNameText ? `Minimize ${this._appNameText}` : 'Minimize',
+                () => this._minimizeApplication());
+            addEntry('Minimize Others', () => this._minimizeOtherApplications());
+            addEntry('Show All', () => this._showAllWindows());
+        }
+
+        if (quitRows.length) {
+            groupStart();
+            for (const child of quitRows)
+                addRow(child);
+        } else if (this._window && !this._desktopFallback) {
+            // The application's title menu has no Quit of its own: the panel's
+            // own ends the menu, where the application would keep it.
+            groupStart();
+            addEntry(this._appNameText ? `Quit ${this._appNameText}` : 'Quit Application',
+                () => this._quitApplication());
+        }
+
+        this._appMenuEmpty = !any;
+    }
+
+    /**
+     * _aboutLabel:
+     * The label of an About entry, named after the application.
+     *
+     * Applications that label the entry just "About" leave the first row of
+     * the Title menu without the name the menu stands for.  The name is added
+     * after the word, as macOS does ("About Hydrogen"); an entry that already
+     * names something of its own ("About DaVinci Resolve", "About Qt") is left
+     * alone.
+     */
+    _aboutLabel(label) {
+        const text = cleanLabel(label || '').trim();
+        const word = text.replace(/\s*(…|\.\.\.)\s*$/, '');
+        if (!this._appNameText || word.toLowerCase() !== 'about')
+            return text;
+
+        // The application's own punctuation stays: "About…" becomes "About
+        // Hydrogen…", the way the entry opens a dialog either way.
+        return `About ${this._appNameText}${text.slice(word.length)}`;
+    }
+
+    /**
+     * _createAppEntry:
+     * A row the panel adds to the Title menu, laid out like the application's
+     * own rows.
+     *
+     * The window controls sit among the application's entries, so they are
+     * built the way those are: with the leading column before the text, filled
+     * with the theme's icon slot when the menu has one and taken out altogether
+     * when it has not.  PopupMenuItem adds its ornament after the label, so its
+     * text cannot take that column at all.
+     */
+    _createAppEntry(label, activate, iconColumn, accel) {
+        const item = new PopupMenu.PopupIndicatorMenuItem(label);
+        item.connect('activate', activate);
+
+        // The keybinding the application labels the entry with goes with it,
+        // right-aligned in the row as in the menu the entry came from.
+        const text = formatAccel(accel);
+        if (text) {
+            item.setAccel(text);
+            item._accel.add_style_class_name('globalmenu-accel');
+        }
+
+        if (iconColumn) {
+            this._useIconSlot(item._icon);
+            item._ornament.set_width(this._menuSlotSize());
+        } else {
+            item.removeActor(item._ornament);
+        }
+
+        return item;
+    }
+
+    /**
+     * _lastQuitIndex:
+     * Where the Quit entry of a title menu starts, or the length of @entries
+     * when it has none.
+     *
+     * Only the last entry counts: an application may have a "Close" entry of
+     * its own further up, which is a command like any other.  Quit belongs at
+     * the end of the menu, so it is taken from there.
+     */
+    _lastQuitIndex(entries) {
+        for (let i = entries.length - 1; i >= 0; i--) {
+            if (entries[i].type === 'separator')
+                continue;
+            return isQuitItem(entries[i]) ? i : entries.length;
+        }
+
+        return entries.length;
+    }
+
+    _toggleAppMenu() {
+        if (this._appMenu.isOpen) {
+            this._appMenu.close();
+            return;
+        }
+        if (this._appMenuEmpty)
+            return;
+        this._closeAllMenus();
+        this._appMenu.open(true);
+    }
+
+    _closeOpenMenus() {
+        for (const menu of this._menus) {
+            if (menu.isOpen)
+                menu.close();
+        }
+    }
+
+    _closeAllMenus() {
+        if (this._appMenu && this._appMenu.isOpen)
+            this._appMenu.close();
+        if (this._systemMenu && this._systemMenu.isOpen)
+            this._systemMenu.close();
+        this._closeOpenMenus();
+    }
+
+    // ---------------------------------------------------------------------
+    // System menu
+    // ---------------------------------------------------------------------
+
+    _toggleSystemMenu() {
+        if (this._systemMenu.isOpen) {
+            this._systemMenu.close();
+            return;
+        }
+
+        this._closeAllMenus();
+        this._buildSystemMenu();
+        this._systemMenu.open(true);
+    }
+
+    /**
+     * _buildSystemMenu:
+     * Fill the system menu in the order macOS uses it.
+     *
+     * It is rebuilt every time it opens: the application name of Force Quit and
+     * the entries of Recent Items change while the applet runs.
+     */
+    _buildSystemMenu() {
+        this._systemMenu.removeAll();
+
+        let any = false;
+        let pendingSeparator = false;
+
+        const add = item => {
+            if (pendingSeparator && any)
+                this._systemMenu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+            pendingSeparator = false;
+            any = true;
+            this._systemMenu.addMenuItem(item);
+        };
+        const addSeparator = () => {
+            pendingSeparator = any;
+        };
+        const addEntry = (label, activate, sensitive) => {
+            const item = new PopupMenu.PopupMenuItem(label);
+            item.setSensitive(sensitive !== false);
+            item.connect('activate', activate);
+            add(item);
+        };
+
+        const systemInformation = this._systemInformationAction();
+        if (systemInformation)
+            addEntry('About This Computer', systemInformation);
+        addSeparator();
+
+        addEntry('System Settings', () => this._launchSystemSettings());
+        addEntry('Software Manager', () => this._launchSoftwareManager());
+        addSeparator();
+
+        add(this._recentItemsMenu());
+        addEntry('Clear Recent Items', () => this._clearRecentItems());
+        addSeparator();
+
+        const target = this._forceQuitTarget();
+        addEntry(target ? `Force Quit ${target}` : 'Force Quit',
+            () => this._forceQuitApplication(), !!target);
+        addSeparator();
+
+        addEntry('Sleep', () => this._sleep());
+        addEntry('Restart', () => this._sessionQuit('--reboot'));
+        addEntry('Shut Down', () => this._sessionQuit('--power-off'));
+        addSeparator();
+
+        addEntry('Lock Screen', () => this._lockScreen());
+        addEntry(`Log Out ${this._userName()}`, () => this._sessionQuit('--logout'));
+    }
+
+    _forceQuitTarget() {
+        if (!this._window || this._desktopFallback)
+            return '';
+        return this._appNameText || '';
+    }
+
+    _forceQuitApplication() {
+        const win = this._window;
+        if (!win || this._desktopFallback)
+            return;
+
+        // Meta drops the window's connection, which is what Force Quit does to
+        // an application that no longer answers its own close requests.
+        try {
+            if (typeof win.kill === 'function') {
+                win.kill();
+                return;
+            }
+        } catch (e) {
+            // Fall back to the process itself.
+        }
+
+        const pid = win.get_pid ? win.get_pid() : 0;
+        if (pid)
+            this._spawn(['kill', '-9', String(pid)]);
+    }
+
+    _recentItemsMenu() {
+        const submenu = new PopupMenu.PopupSubMenuMenuItem('Recent Items');
+        this._fillRecentItems(submenu.menu);
+        return submenu;
+    }
+
+    /**
+     * _clearRecentItems:
+     * Empty both halves of Recent Items: the applet's own history of recent
+     * applications and the recent files GTK keeps for the whole desktop.
+     */
+    _clearRecentItems() {
+        if (this._recentAppsSaveId) {
+            GLib.source_remove(this._recentAppsSaveId);
+            this._recentAppsSaveId = 0;
+        }
+        this._recentApps = [];
+        this._saveRecentApps();
+
+        try {
+            Gtk.RecentManager.get_default().purge_items();
+        } catch (e) {
+            global.logError(`Global Menu: could not clear recent files: ${e.message}`);
+        }
+    }
+
+    /**
+     * _fillRecentItems:
+     * Recently used programs, documents and network locations.
+     *
+     * Documents and locations come from GTK's recent files, which Cinnamon's
+     * privacy setting can switch off.  Programs are the applications the panel
+     * has shown; Cinnamon keeps no such history, so the applet keeps its own.
+     *
+     * Each group carries a label, and a label is only added when its group has
+     * entries, so an empty section leaves no heading behind.
+     */
+    _fillRecentItems(menu) {
+        menu.removeAll();
+
+        let added = 0;
+
+        const add = (label, activate) => {
+            const item = new PopupMenu.PopupMenuItem(label);
+            item.actor.add_style_class_name('globalmenu-recent-item');
+            item.connect('activate', activate);
+            menu.addMenuItem(item);
+            added++;
+        };
+        const header = (label) => {
+            if (added > 0)
+                menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+            const item = new PopupMenu.PopupMenuItem(label);
+            item.setSensitive(false);
+            item.actor.add_style_class_name('globalmenu-recent-header');
+            menu.addMenuItem(item);
+        };
+
+        const apps = [];
+        for (const recent of this._recentApps) {
+            const info = this._desktopInfo(recent.id);
+            if (info)
+                apps.push([recent.name || info.get_display_name(), info]);
+        }
+
+        if (apps.length) {
+            header('Recent Apps');
+            for (const [label, info] of apps)
+                add(label, () => this._launchAppInfo(info));
+        }
+
+        if (this._rememberRecents()) {
+            const documents = [];
+            const locations = [];
+
+            for (const info of this._recentInfos()) {
+                const uri = info.get_uri() || '';
+                const scheme = uri.split(':', 1)[0].toLowerCase();
+
+                if (scheme === 'file') {
+                    if (documents.length < RECENT_DOCUMENTS_MAX)
+                        documents.push(info);
+                } else if (NETWORK_SCHEMES.indexOf(scheme) !== -1) {
+                    if (locations.length < RECENT_LOCATIONS_MAX)
+                        locations.push(info);
+                }
+            }
+
+            if (documents.length)
+                header('Recent Files');
+            for (const info of documents)
+                add(this._recentLabel(info), () => this._openUri(info.get_uri()));
+
+            if (locations.length) {
+                header('Recent Network Locations');
+                for (const info of locations)
+                    add(this._recentLabel(info), () => this._openUri(info.get_uri()));
+            }
+        }
+
+        if (added === 0) {
+            const empty = new PopupMenu.PopupMenuItem('No Recent Items');
+            empty.setSensitive(false);
+            menu.addMenuItem(empty);
+        }
+    }
+
+    _recentInfos() {
+        try {
+            if (!this._recentManager)
+                this._recentManager = Gtk.RecentManager.get_default();
+
+            return (this._recentManager.get_items() || [])
+                .slice()
+                .sort((a, b) => this._recentTime(b) - this._recentTime(a));
+        } catch (e) {
+            return [];
+        }
+    }
+
+    _recentTime(info) {
+        try {
+            const modified = info.get_modified();
+            if (modified && typeof modified.to_unix === 'function')
+                return modified.to_unix();
+            return Number(modified) || 0;
+        } catch (e) {
+            return 0;
+        }
+    }
+
+    _recentLabel(info) {
+        try {
+            return info.get_display_name() || info.get_uri();
+        } catch (e) {
+            return '';
+        }
+    }
+
+    _rememberRecents() {
+        try {
+            if (!this._privacySettings) {
+                this._privacySettings = new Gio.Settings({
+                    schema_id: 'org.cinnamon.desktop.privacy',
+                });
+            }
+            return this._privacySettings.get_boolean('remember-recent-files');
+        } catch (e) {
+            return true;
+        }
+    }
+
+    _openUri(uri) {
+        try {
+            Gio.app_info_launch_default_for_uri(uri, global.create_app_launch_context());
+        } catch (e) {
+            global.logError(`Global Menu: could not open ${uri}: ${e.message}`);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // System menu actions
+    // ---------------------------------------------------------------------
+
+    _systemInformationAction() {
+        const info = this._firstDesktopInfo([
+            'mintreport.desktop',                // Linux Mint: System Information
+            'hardinfo.desktop',
+            'org.gnome.SystemMonitor.desktop',
+            'gnome-system-monitor.desktop',
+            'mate-system-monitor.desktop',
+        ]);
+        if (info)
+            return () => this._launchAppInfo(info);
+
+        // Ubuntu's Settings has the same page behind "About".
+        if (GLib.find_program_in_path('gnome-control-center'))
+            return () => this._spawn(['gnome-control-center', 'info-overview']);
+
+        return null;
+    }
+
+    _launchSystemSettings() {
+        const info = this._firstDesktopInfo([
+            'cinnamon-settings.desktop',
+            'gnome-control-center.desktop',
+            'systemsettings.desktop',
+        ]);
+        if (info) {
+            this._launchAppInfo(info);
+            return;
+        }
+
+        for (const command of ['cinnamon-settings', 'gnome-control-center']) {
+            if (GLib.find_program_in_path(command)) {
+                this._spawn([command]);
+                return;
+            }
+        }
+    }
+
+    _launchSoftwareManager() {
+        const wanted = (this.softwareManagerCommand || '').trim();
+        if (wanted) {
+            // A desktop file id, with or without the .desktop, or a command.
+            const info = this._desktopInfo(wanted) || this._desktopInfo(`${wanted}.desktop`);
+            if (info)
+                this._launchAppInfo(info);
+            else
+                this._spawnCommandLine(wanted);
+            return;
+        }
+
+        const info = this._firstDesktopInfo([
+            'mintinstall.desktop',               // Linux Mint: Software Manager
+            'org.gnome.Software.desktop',
+            'gnome-software.desktop',
+            'synaptic.desktop',
+            'pamac-manager.desktop',
+            'plasma-discover.desktop',
+        ]);
+        if (info)
+            this._launchAppInfo(info);
+    }
+
+    _sleep() {
+        if (GLib.find_program_in_path('systemctl'))
+            this._spawn(['systemctl', 'suspend']);
+        else
+            this._spawn(['loginctl', 'suspend']);
+    }
+
+    /**
+     * _sessionQuit:
+     * Log out, restart or shut down through Cinnamon's own session dialog, which
+     * asks before it ends the session.  Without it, logind and systemd do the
+     * same thing directly.
+     */
+    _sessionQuit(flag) {
+        if (GLib.find_program_in_path('cinnamon-session-quit')) {
+            this._spawn(['cinnamon-session-quit', flag]);
+            return;
+        }
+
+        if (flag === '--logout') {
+            this._spawn(['loginctl', 'terminate-user', GLib.get_user_name()]);
+            return;
+        }
+
+        this._spawn(['systemctl', flag === '--reboot' ? 'reboot' : 'poweroff']);
+    }
+
+    _lockScreen() {
+        if (GLib.find_program_in_path('cinnamon-screensaver-command')) {
+            this._spawn(['cinnamon-screensaver-command', '-l']);
+            return;
+        }
+        if (GLib.find_program_in_path('xdg-screensaver'))
+            this._spawn(['xdg-screensaver', 'lock']);
+    }
+
+    _userName() {
+        try {
+            const name = GLib.get_real_name();
+            if (name)
+                return name;
+        } catch (e) {
+            // Fall back to the account name.
+        }
+        return GLib.get_user_name();
+    }
+
+    /**
+     * _syncIconSize:
+     * The size of the system menu and application icons.
+     *
+     * The setting is one size for both, in pixels; 0 keeps them the size that
+     * matches the panel, the way the applet has always drawn them.
+     */
+    _syncIconSize() {
+        const size = Math.round(Number(this.iconSize) || 0);
+        this._iconSize = size > 0 ? size : this._panelIconSize;
+
+        if (this._systemIcon)
+            this._systemIcon.icon_size = this._iconSize;
+        if (this._appIcon)
+            this._appIcon.icon_size = this._iconSize;
+    }
+
+    /**
+     * _systemIconValue:
+     * The icon of the system menu button.
+     *
+     * The setting is an icon file chooser, whose value is either an icon name
+     * or the path of an image file, and it falls back to Cinnamon's symbolic
+     * icon.  St.Icon wants one or the other as its construct property.
+     */
+    _systemIconValue() {
+        const value = (this.systemMenuIcon || '').trim();
+
+        if (value.charAt(0) === '/') {
+            try {
+                return { gicon: new Gio.FileIcon({ file: Gio.File.new_for_path(value) }) };
+            } catch (e) {
+                // The file is gone: fall back to the default icon.
+            }
+        }
+
+        const name = value || 'cinnamon-symbolic';
+        try {
+            if (Gtk.IconTheme.get_default().has_icon(name))
+                return { icon_name: name };
+        } catch (e) {
+            // Take the name as it is.
+        }
+        return { icon_name: 'cinnamon-symbolic' };
+    }
+
+    /**
+     * _appIconTakesSystemMenu:
+     * Whether the application's icon stands in for the system menu icon.
+     *
+     * The setting has to ask for it and the system menu has to be shown; the
+     * icon itself has to be there as well, since the desktop and programs that
+     * name no icon leave the system menu button as it is.  "Show application
+     * icon" does not come into it: with that off the icon stands in on the
+     * system menu button alone.
+     */
+    _appIconTakesSystemMenu() {
+        return !!(this.showSystemMenu && this.appIconInSystemMenu
+            && this._appIconGIcon);
+    }
+
+    /**
+     * _syncSystemIcon:
+     * The icon of the system menu button.
+     *
+     * While the application's icon is shown there, the button carries that
+     * icon instead of the one the setting names; otherwise it goes back to the
+     * configured icon, which may be a theme icon or an image file.  It is the
+     * next focused application that gives the button its own icon again.
+     */
+    _syncSystemIcon() {
+        if (!this._systemIcon)
+            return;
+
+        if (this._appIconTakesSystemMenu()) {
+            this._systemIcon.gicon = this._appIconGIcon;
+            return;
+        }
+
+        const value = this._systemIconValue();
+        if (value.gicon)
+            this._systemIcon.gicon = value.gicon;
+        else
+            this._systemIcon.icon_name = value.icon_name;
+    }
+
+    _desktopInfo(id) {
+        if (!id)
+            return null;
+
+        try {
+            return Gio.DesktopAppInfo.new(id) || null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    /**
+     * _desktopInfoForClass:
+     * The desktop file of the application whose StartupWMClass is @wmClass,
+     * compared without regard to case (Electron applications use their package
+     * name as the window class, while the desktop file names itself in
+     * StartupWMClass: "codebuff-freebuff-desktop" for "Freebuff").
+     */
+    _desktopInfoForClass(wmClass) {
+        const wanted = (wmClass || '').toLowerCase();
+        if (!wanted)
+            return null;
+
+        try {
+            for (const info of Gio.AppInfo.get_all()) {
+                if (typeof info.get_startup_wm_class !== 'function')
+                    continue;
+                if ((info.get_startup_wm_class() || '').toLowerCase() !== wanted)
+                    continue;
+
+                const desktop = this._desktopInfo(info.get_id());
+                if (desktop)
+                    return desktop;
+            }
+        } catch (e) {
+            // Match the words of the class instead.
+        }
+
+        return null;
+    }
+
+    /**
+     * _desktopInfoForToken:
+     * The installed application whose desktop file id ends in @token
+     * ("freebuff.desktop" for "freebuff"), or null.
+     */
+    _desktopInfoForToken(token) {
+        try {
+            for (const group of Gio.DesktopAppInfo.search(token) || []) {
+                for (const id of group) {
+                    const base = id.replace(/\.desktop$/, '').split('.').pop()
+                        .toLowerCase();
+                    if (base !== token)
+                        continue;
+
+                    const info = this._desktopInfo(id);
+                    if (info)
+                        return info;
+                }
+            }
+        } catch (e) {
+            // Try the next word.
+        }
+
+        return null;
+    }
+
+    /**
+     * _desktopInfoForWindow:
+     * The desktop file of the application in focus.
+     *
+     * The window tracker gives an application without a desktop file an id of
+     * its own ("window:49"), which cannot be launched again later.  The window
+     * class finds the desktop file the tracker missed: its StartupWMClass, or
+     * the words of the class in a desktop file id.
+     */
+    _desktopInfoForWindow() {
+        try {
+            const info = this._app && this._app.get_app_info
+                ? this._app.get_app_info() : null;
+            const desktop = info && info.get_id() ? this._desktopInfo(info.get_id()) : null;
+            if (desktop)
+                return desktop;
+        } catch (e) {
+            // Fall back to the window class.
+        }
+
+        const wmClass = this._window && this._window.get_wm_class
+            ? (this._window.get_wm_class() || '') : '';
+        if (!wmClass)
+            return null;
+
+        const byClass = this._desktopInfoForClass(wmClass);
+        if (byClass)
+            return byClass;
+
+        for (const token of wmClassTokens(wmClass)) {
+            const desktop = this._desktopInfoForToken(token);
+            if (desktop)
+                return desktop;
+        }
+
+        return null;
+    }
+
+    _firstDesktopInfo(ids) {
+        for (const id of ids) {
+            const info = this._desktopInfo(id);
+            if (info)
+                return info;
+        }
+        return null;
+    }
+
+    _launchAppInfo(info) {
+        if (!info)
+            return;
+
+        try {
+            info.launch([], global.create_app_launch_context());
+        } catch (e) {
+            global.logError(`Global Menu: could not launch ${info.get_id()}: ${e.message}`);
+        }
+    }
+
+    _spawn(argv) {
+        try {
+            Util.spawn(argv);
+        } catch (e) {
+            global.logError(`Global Menu: could not run ${argv[0]}: ${e.message}`);
+        }
+    }
+
+    _spawnCommandLine(command) {
+        try {
+            Util.spawnCommandLine(command);
+        } catch (e) {
+            global.logError(`Global Menu: could not run ${command}: ${e.message}`);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Recently used applications
+    // ---------------------------------------------------------------------
+
+    _recentAppsPath() {
+        return GLib.build_filenamev([
+            GLib.get_user_cache_dir(), 'cinnamon-globalmenu', 'recent-apps.json']);
+    }
+
+    _loadRecentApps() {
+        this._recentApps = [];
+
+        try {
+            const [, contents] = GLib.file_get_contents(this._recentAppsPath());
+            const parsed = JSON.parse(ByteArray.toString(contents));
+            if (!Array.isArray(parsed))
+                return;
+
+            this._recentApps = parsed
+                .filter(recent => recent && typeof recent.id === 'string'
+                    && recent.id.indexOf('window:') !== 0)
+                .slice(0, RECENT_APPS_MAX);
+        } catch (e) {
+            // No history yet, or it is unreadable: start a new one.
+        }
+    }
+
+    /**
+     * _recordRecentApp:
+     * Remember the application of the focused window for "Recent Items".  Only
+     * the application is recorded, and only while the system menu is on.
+     */
+    _recordRecentApp() {
+        if (!this.showSystemMenu || this._desktopFallback || !this._app)
+            return;
+
+        const info = this._desktopInfoForWindow();
+        const id = info && info.get_id ? info.get_id() : '';
+        if (!id || !this._appNameText)
+            return;
+
+        if (this._recentApps.length && this._recentApps[0].id === id)
+            return;
+
+        this._recentApps = [{ id: id, name: this._appNameText }]
+            .concat(this._recentApps.filter(recent => recent.id !== id))
+            .slice(0, RECENT_APPS_MAX);
+
+        if (this._recentAppsSaveId)
+            GLib.source_remove(this._recentAppsSaveId);
+        this._recentAppsSaveId = GLib.timeout_add(GLib.PRIORITY_DEFAULT,
+            RECENT_APPS_SAVE_DELAY_MS, () => {
+                this._recentAppsSaveId = 0;
+                this._saveRecentApps();
+                return GLib.SOURCE_REMOVE;
+            });
+    }
+
+    _saveRecentApps() {
+        try {
+            const path = this._recentAppsPath();
+            GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o755);
+            GLib.file_set_contents(path, JSON.stringify(this._recentApps));
+        } catch (e) {
+            // The history is a convenience; the menu works without it.
+        }
+    }
+
+    _syncAppearance() {
+        if (this._systemButton)
+            this._systemButton.visible = this.showSystemMenu;
+
+        if (this._systemMenu && !this.showSystemMenu && this._systemMenu.isOpen)
+            this._systemMenu.close();
+
+        this._syncSystemIcon();
+
+        this._appLabel.visible = this.showAppName;
+        this._appIcon.visible = this.showAppIcon && !!this._appIconGIcon
+            && !this._appIconTakesSystemMenu();
+        this._appButton.visible = this._appMenuShown();
+
+        if (this.boldAppName)
+            this._appLabel.add_style_class_name('globalmenu-bold');
+        else
+            this._appLabel.remove_style_class_name('globalmenu-bold');
+
+        this._syncVisibility();
+    }
+
+    _syncVisibility() {
+        const editing = global.settings.get_boolean('panel-edit-mode');
+
+        if (this._systemButton)
+            this._systemButton.visible = this.showSystemMenu;
+
+        // Keep the applet visible and labelled while panels are being edited,
+        // even when no application is focused.
+        if (editing && this._appNameText === '' && !this.showSystemMenu) {
+            this._appLabel.set_text('Cinnamon Global Menu');
+            this._appLabel.visible = true;
+            this._appButton.visible = true;
+            this.actor.visible = true;
+            return;
+        }
+
+        this._appLabel.set_text(this._appNameText);
+        this.actor.visible = editing || this.showSystemMenu
+            || this._window != null || this._appNameText !== '';
+    }
+
+    _onEditModeChanged() {
+        if (global.settings.get_boolean('panel-edit-mode')) {
+            this._closeAllMenus();
+            this._syncVisibility();
+        } else {
+            this._appLabel.set_text(this._appNameText);
+            this._onFocusChanged();
+        }
+
+        this._syncButtonsReactive();
+    }
+
+    /**
+     * _syncButtonsReactive:
+     * Let a press reach the applet, so it can be dragged in panel edit mode.
+     *
+     * Every part of the panel's menu bar is an St.Button, and an St.Button
+     * takes the button press for itself, before the drag handler Cinnamon put
+     * on the applet ever sees it.  While panels are being edited the buttons
+     * give the press up (and stop opening menus), so the applet behaves like
+     * the other applets and can be dragged to another place on the panel.
+     */
+    _syncButtonsReactive() {
+        const editing = global.settings.get_boolean('panel-edit-mode');
+        const reactive = !this._inactive && !editing;
+
+        if (this._appButton)
+            this._appButton.reactive = reactive;
+
+        // The system menu belongs to the session, not to the window in focus, so
+        // it keeps working while the window's menus are greyed out.
+        if (this._systemButton)
+            this._systemButton.reactive = !editing;
+
+        for (const button of this._buttons)
+            button.reactive = reactive;
+    }
+
+    /**
+     * _syncButtonHover:
+     * Give the buttons back the hover state a click needs.
+     *
+     * St.Button only reports a click when the pointer is still over it at
+     * release, and while a menu is open its manager blocks the panel's motion
+     * and enter events, so a button the pointer moved onto does not know it is
+     * hovered.  Without this, the buttons ignored clicks until the pointer
+     * left the panel and came back.
+     */
+    _syncButtonHover() {
+        for (const button of [this._systemButton, this._appButton, ...this._buttons]) {
+            if (button && !button.is_finalized())
+                button.sync_hover();
+        }
+    }
+
+    on_orientation_changed(orientation) {
+        this._panelOrientation = orientation;
+        this._appMenu.setOrientation(orientation);
+        this._systemMenu.setOrientation(orientation);
+        for (const menu of this._menus)
+            menu.setOrientation(orientation);
+    }
+
+    // ---------------------------------------------------------------------
+    // Focus tracking
+    // ---------------------------------------------------------------------
+
+    /**
+     * _desktopWindow:
+     * The window Nemo draws the desktop icons in, or null.
+     *
+     * Its menus are the desktop's own: File → Create New Folder, Change Desktop
+     * Background, Display Settings, ….  The GTK module exports them for the
+     * desktop window, so the panel can show them when no application window is
+     * in focus.
+     */
+    _desktopWindow() {
+        try {
+            for (const actor of global.get_window_actors()) {
+                const win = actor.meta_window;
+                if (win && win.get_window_type() === Meta.WindowType.DESKTOP
+                        && windowXid(win))
+                    return win;
+            }
+        } catch (e) {
+            // No window actors: nothing to fall back to.
+        }
+
+        return null;
+    }
+
+    /**
+     * _enableGtk4Preload:
+     * Make the GTK4 menu reader reach the applications started from here on.
+     *
+     * install.sh puts the library into ~/.xsessionrc, which the session reads at
+     * login.  The running session started before that file existed, so the
+     * preload is also put into this process's environment: every application
+     * launched from the panel inherits it, and GTK4 menus work without logging
+     * out first.  The session-wide file is what covers everything else.
+     */
+    _enableGtk4Preload() {
+        try {
+            const path = GLib.build_filenamev([
+                GLib.get_user_data_dir(), 'cinnamon-globalmenu', 'libglobalmenu-gtk4.so']);
+            if (!GLib.file_test(path, GLib.FileTest.EXISTS))
+                return;
+
+            const current = GLib.getenv('LD_PRELOAD') || '';
+            if (current.split(':').indexOf(path) === -1) {
+                GLib.setenv('LD_PRELOAD', current ? `${path}:${current}` : path, true);
+                this._preloadAdded = true;
+            }
+
+            // The session may already have the preload in its environment, but
+            // applications the bus daemon starts do not inherit this process's
+            // environment (see _setActivationVariable).
+            this._setActivationVariable(`LD_PRELOAD=${GLib.getenv('LD_PRELOAD') || path}`);
+        } catch (e) {
+            // The session-wide preload still applies to the next login.
+        }
+    }
+
+    /**
+     * _setActivationVariable:
+     * Give an environment variable to applications started by the session bus.
+     *
+     * Applications whose desktop entries are DBusActivatable (Celluloid among
+     * them) are started by the bus daemon, not by the panel, so they do not
+     * inherit this process's environment.  The activation environment is what
+     * reaches them instead.
+     */
+    _setActivationVariable(variable) {
+        try {
+            if (!GLib.find_program_in_path('dbus-update-activation-environment'))
+                return;
+
+            GLib.spawn_async(null,
+                ['dbus-update-activation-environment', variable],
+                null, GLib.SpawnFlags.SEARCH_PATH, null, null);
+        } catch (e) {
+            // Applications started from the panel still inherit it.
+        }
+    }
+
+    /**
+     * _disableGtk4Preload:
+     * Take the library back out of the environment if this instance put it
+     * there, so an applet that is gone does not preload a library that no longer
+     * exists.
+     */
+    _disableGtk4Preload() {
+        if (!this._preloadAdded)
+            return;
+
+        this._preloadAdded = false;
+        try {
+            const path = GLib.build_filenamev([
+                GLib.get_user_data_dir(), 'cinnamon-globalmenu', 'libglobalmenu-gtk4.so']);
+            const kept = (GLib.getenv('LD_PRELOAD') || '')
+                .split(':').filter(entry => entry && entry !== path);
+
+            if (kept.length)
+                GLib.setenv('LD_PRELOAD', kept.join(':'), true);
+            else
+                GLib.unsetenv('LD_PRELOAD');
+        } catch (e) {
+            // Nothing to restore.
+        }
+    }
+
+    _onFocusChanged() {
+        const focused = global.display.focus_window;
+        const appWindow = isAppWindow(focused) ? focused : null;
+        // Whether the panel is showing the desktop's menus right now.  They
+        // belong to no application and are never kept for the next one.
+        const wasDesktop = this._desktopFallback;
+
+        // Without an application window in focus the desktop's own menus are
+        // shown, so the menu bar is never empty: not at login, and not when
+        // every window is closed.
+        const desktop = appWindow ? null : this._desktopWindow();
+        const win = appWindow || desktop;
+
+        this._desktopFallback = desktop !== null;
+        this._window = win;
+
+        // At login the desktop window may not exist yet; keep looking for it.
+        if (win)
+            this._cancelStartupRetry();
+        else
+            this._scheduleStartupRetry();
+
+        // Any lookup still in flight belongs to the previous window.
+        this._lookupToken++;
+        const token = this._lookupToken;
+        this._cancelMenuSwitch();
+        this._optionsFallback = null;
+        this._resubscribed = false;
+
+        // A program the settings list as one to leave alone keeps its menus in
+        // its own window: the panel shows its name and its Title menu, and no
+        // menu bar.  The GTK modules leave its buttons alone as well, so the
+        // program keeps every menu it draws itself.
+        if (win && this._appIsIgnored(win)) {
+            this._clearAppMenu();
+            this._adoptWindow();
+            return;
+        }
+
+        // Focus came back to the window the panel's menus come from.
+        if (win && this._client && win === this._menuOwnerWindow) {
+            this._setMenusInactive(false);
+            this._adoptWindow();
+            return;
+        }
+
+        // Another window of the same application - a dialog, say.  Dialogs have
+        // no menu of their own, so instead of emptying the panel the menus of the
+        // application stay, greyed out and not openable, until focus goes back to
+        // the window they belong to.
+        //
+        // Two windows are not dialogs here, whatever their type says: the
+        // desktop, which belongs to Nemo but has the desktop's own menus, and
+        // another normal window of the application, which either has menus of
+        // its own or is about to publish them.
+        if (win && this._client && !this._desktopFallback &&
+                this._sameApplication(win, this._menuOwnerWindow)) {
+            // Dialogs never have a menu bar of their own, and the empty menu bar
+            // appmenu-gtk3-module gives them would only replace the menus with
+            // nothing: grey the menus out straight away.  The application name
+            // and its menu are left as they are, so the panel keeps saying
+            // "LibreOffice Writer" over a Writer dialog.
+            if (win.get_window_type() !== Meta.WindowType.NORMAL) {
+                this._setMenusInactive(true);
+                this._syncVisibility();
+                return;
+            }
+
+            this._releaseClient();
+            this._followWindow(win, token);
+            this._lookupMenus(win, token, null);
+            this._retryMenuLookup(win, token, 0);
+            return;
+        }
+
+        // The previous application's menus stay on the panel until this one
+        // publishes its own (see _beginMenuSwitch).
+        this._releaseClient();
+
+        if (!win) {
+            this._adoptWindow();
+            this._clearAppMenu();
+            return;
+        }
+
+        // The desktop's menus are not an application's: when a program gets
+        // the focus they are dropped at once, so a program without a menu bar
+        // never shows Nemo's menus while it is being looked up.
+        if (wasDesktop) {
+            this._adoptWindow();
+            this._destroyMenus();
+        } else {
+            this._followWindow(win, token);
+        }
+        this._lookupMenus(win, token, null);
+        this._retryMenuLookup(win, token, 0);
+    }
+
+    /**
+     * _lookupMenus:
+     * Find and show the menus of @win: a dbusmenu from the registrar, the GTK
+     * menu model the window advertises, the header bar menu the Options module
+     * exports, or, for a dialog, the menus of the window it belongs to.
+     * @onMissing runs when none of those exists.
+     */
+    _lookupMenus(win, token, onMissing) {
+        const lookupWindow = (target, next) => {
+            const xid = windowXid(target);
+            if (!xid) {
+                next();
+                return;
+            }
+            this._registrar.lookup(xid, (busName, path) => {
+                // Focus changed while the lookup was in flight.
+                if (token !== this._lookupToken)
+                    return;
+                if (busName && path)
+                    this._loadClient(busName, path, target);
+                else
+                    next();
+            });
+        };
+
+        lookupWindow(win, () => {
+            // appmenu-gtk3-module exports a window's real menu bar from its
+            // GtkMenuBar, but without the icons of the items.  The Options
+            // module exports the same menu bar from the widgets, icons
+            // included, so it is preferred for those windows.
+            if (this._appmenuMenubarPath(win)) {
+                const xid = windowXid(win);
+                this._registrar.lookupOptions(xid, (optionsBus, optionsPath) => {
+                    if (token !== this._lookupToken)
+                        return;
+
+                    if (optionsBus && optionsPath) {
+                        this._loadOptionsMenu(win, token, () => {
+                            if (this._loadGtkMenu(win, token, true)) {
+                                this._optionsFallback = () => this._loadOptionsMenu(win, token,
+                                    () => this._retryGtkMenu(win, token, 0));
+                                return;
+                            }
+                            if (onMissing)
+                                onMissing();
+                        }, 2);
+                        return;
+                    }
+
+                    // The module registers a window a moment after it appears,
+                    // so the menu bar is shown for now and taken over when the
+                    // export shows up.
+                    if (this._loadGtkMenu(win, token, true)) {
+                        this._optionsFallback = () => this._loadOptionsMenu(win, token,
+                            () => this._retryGtkMenu(win, token, 0));
+                        this._preferOptionsMenu(win, token, 0);
+                        return;
+                    }
+
+                    if (onMissing)
+                        onMissing();
+                });
+                return;
+            }
+
+            // A GTK window that advertises a menu bar (LibreOffice among them)
+            // publishes it as a GMenuModel instead of a dbusmenu.
+            if (this._loadGtkMenu(win, token, true)) {
+                // Header bar applications are given an (empty) menu bar path by
+                // appmenu-gtk3-module as well; if that model has nothing in it,
+                // fall back to the Options menu (see _updateMenus), and if that
+                // does not exist either, come back to the menu bar.
+                this._optionsFallback = () => this._loadOptionsMenu(win, token,
+                    () => this._retryGtkMenu(win, token, 0));
+                return;
+            }
+
+            // Header bar applications keep their menus in a hamburger button;
+            // the globalmenu-options GTK module exports that as "Options".
+            this._loadOptionsMenu(win, token, () => {
+                // Only now guess the menu bar path GTK uses for application
+                // windows: claiming it earlier would hide the Options menu.
+                if (this._loadGtkMenu(win, token, false))
+                    return;
+
+                // Dialogs usually do not register a menu of their own: fall back
+                // to the toplevel window they belong to.
+                const parent = win.get_transient_for ? win.get_transient_for() : null;
+                if (!parent) {
+                    if (onMissing)
+                        onMissing();
+                    return;
+                }
+                lookupWindow(parent, () => {
+                    if (this._loadGtkMenu(parent, token, true))
+                        return;
+                    this._loadOptionsMenu(parent, token, () => {
+                        if (!this._loadGtkMenu(parent, token, false) && onMissing)
+                            onMissing();
+                    });
+                });
+            });
+        });
+    }
+
+    /**
+     * _appmenuMenubarPath:
+     * The menu bar path appmenu-gtk3-module exports for @win, if it exports one.
+     */
+    _appmenuMenubarPath(win) {
+        const path = win.get_gtk_menubar_object_path
+            ? win.get_gtk_menubar_object_path() : null;
+        return path && path.indexOf('/org/appmenu/') === 0 ? path : null;
+    }
+
+    /**
+     * _preferOptionsMenu:
+     * Replace an appmenu menu bar with the Options module's export once the
+     * module registers the window.
+     *
+     * appmenu-gtk3-module exports a real menu bar without the icons of its
+     * items; the Options module exports the same bar from the widgets, icons
+     * included.  A window is registered shortly after it appears, which may be
+     * after it was focused, hence the timed checks.
+     */
+    _preferOptionsMenu(win, token, attempt) {
+        const xid = windowXid(win);
+        if (!xid || token !== this._lookupToken)
+            return;
+
+        attempt = attempt || 0;
+
+        this._registrar.lookupOptions(xid, (busName, path) => {
+            if (token !== this._lookupToken)
+                return;
+
+            if (busName && path) {
+                // Already showing this very export.
+                if (this._client && this._client._busName === busName
+                        && this._client._menuPath === path)
+                    return;
+                this._loadOptionsMenu(win, token, null, 1);
+                return;
+            }
+
+            if (attempt < 4) {
+                GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => {
+                    this._preferOptionsMenu(win, token, attempt + 1);
+                    return GLib.SOURCE_REMOVE;
+                });
+            }
+        });
+    }
+
+    /**
+     * _setMenusInactive:
+     * Grey out the menus without removing them, for a window of the same
+     * application that has no menu of its own (a dialog).  The application
+     * menu keeps working.
+     */
+    _setMenusInactive(inactive) {
+        inactive = !!inactive;
+        if (inactive === this._inactive)
+            return;
+
+        this._inactive = inactive;
+        if (inactive)
+            this._closeOpenMenus();
+        this._applyInactiveStyle();
+    }
+
+    _applyInactiveStyle() {
+        for (const button of this._buttons) {
+            const label = button.get_child();
+            if (!label)
+                continue;
+            if (this._inactive)
+                label.add_style_class_name('globalmenu-inactive');
+            else
+                label.remove_style_class_name('globalmenu-inactive');
+        }
+        this._syncButtonsReactive();
+    }
+
+    /**
+     * _appOf:
+     * The application @win belongs to.  The window tracker forgets a window's
+     * application once focus has moved away and back, so the window's WM_CLASS
+     * is looked up in the installed applications as well; that is how Writer
+     * keeps showing "LibreOffice" instead of "libreoffice-writer".
+     */
+    /**
+     * _processAppName:
+     * The display name of the desktop file of @win's process.
+     *
+     * A window the tracker cannot identify only offers its window class, which
+     * many programs share: Linux Mint's Python applications all call themselves
+     * "App.py", and a desktop file that claims that class may name another
+     * program.  The process's command line carries the program's own name (the
+     * executable, or the directory of its script), which finds its desktop
+     * file, and that file's name is the name to show.
+     */
+    _processAppName(win) {
+        const pid = win && win.get_pid ? win.get_pid() : 0;
+        if (!pid)
+            return '';
+
+        let argv;
+        try {
+            const [ok, contents] = GLib.file_get_contents(`/proc/${pid}/cmdline`);
+            if (!ok)
+                return '';
+            argv = ByteArray.toString(contents).split('\u0000').filter(Boolean);
+        } catch (e) {
+            return '';
+        }
+
+        const generic = new Set(['usr', 'lib', 'lib64', 'libexec', 'bin', 'sbin',
+            'share', 'opt', 'snap', 'local', 'python', 'python3', 'python2',
+            'main', 'app', 'run', 'env', 'flatpak', 'application',
+            'applications', 'source', 'src']);
+        const words = [];
+
+        for (const arg of argv) {
+            if (arg.endsWith('.py'))
+                words.push(GLib.path_get_basename(arg).replace(/\.py$/, ''));
+            for (const part of arg.split('/'))
+                words.push(part.replace(/\.py$/, ''));
+        }
+
+        for (const word of words) {
+            const token = (word || '').toLowerCase();
+            if (token.length < 4 || generic.has(token))
+                continue;
+
+            const info = this._desktopInfo(`${token}.desktop`);
+            if (info)
+                return info.get_display_name() || info.get_name() || '';
+        }
+
+        return '';
+    }
+
+    _windowTitle() {
+        if (!this._window || !this._window.get_title)
+            return '';
+        try {
+            return (this._window.get_title() || '').trim();
+        } catch (e) {
+            return '';
+        }
+    }
+
+    _appOf(win) {
+        if (!win)
+            return null;
+
+        const app = Cinnamon.WindowTracker.get_default().get_window_app(win);
+        if (app)
+            return app;
+
+        const wmClass = win.get_wm_class ? win.get_wm_class() : null;
+        if (!wmClass)
+            return null;
+
+        try {
+            const appSystem = imports.gi.Cinnamon.AppSystem.get_default();
+            return appSystem.lookup_startup_wmclass(wmClass)
+                || appSystem.lookup_desktop_wmclass(wmClass)
+                || null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    /**
+     * _sameApplication:
+     * Whether @win is another window of the application that owns @owner.
+     * A window tracker can lose an application, so the process id decides when
+     * the names do not match: a dialog of an application runs in the same
+     * process as the windows it belongs to.
+     */
+    _sameApplication(win, owner) {
+        if (!win || !owner)
+            return false;
+        if (win === owner)
+            return true;
+
+        const name = this._appNameOf(win);
+        if (name && this._menuOwnerAppName && name === this._menuOwnerAppName)
+            return true;
+
+        const pid = win.get_pid ? win.get_pid() : 0;
+        const ownerPid = owner.get_pid ? owner.get_pid() : 0;
+        return pid !== 0 && pid === ownerPid;
+    }
+
+    /**
+     * _desktopAppName:
+     * The display name of the application that owns @wmClass, from its desktop
+     * file ("LibreOffice Writer" for "libreoffice-writer"), or ''.
+     */
+    _desktopAppName(wmClass) {
+        if (!wmClass)
+            return '';
+
+        if (this._desktopNames.has(wmClass))
+            return this._desktopNames.get(wmClass);
+
+        // The desktop file's StartupWMClass is matched first, then the words
+        // of the window class ("codebuff-freebuff-desktop" finds
+        // freebuff.desktop).
+        let info = this._desktopInfoForClass(wmClass);
+        if (!info) {
+            for (const token of wmClassTokens(wmClass)) {
+                info = this._desktopInfoForToken(token);
+                if (info)
+                    break;
+            }
+        }
+
+        const name = info ? (info.get_display_name() || '') : '';
+        this._desktopNames.set(wmClass, name);
+        return name;
+    }
+
+    /**
+     * _appNameOf:
+     * The name shown for the application @win belongs to.  It is remembered per
+     * window, so a window that the tracker stops recognising keeps the name the
+     * panel showed before instead of falling back to its WM_CLASS.
+     */
+    _appNameOf(win) {
+        const app = this._appOf(win);
+        if (app && app.get_name())
+            return app.get_name();
+
+        const xid = windowXid(win);
+        if (xid && this._appNames.has(xid))
+            return this._appNames.get(xid);
+
+        return win && win.get_wm_class ? (win.get_wm_class() || '') : '';
+    }
+
+    /**
+     * _appIsIgnored:
+     * Whether @win belongs to a program the settings say to leave alone.
+     *
+     * A program that only shows a sample menu (a theme previewer, for one)
+     * looks exactly like one with a real menu, and taking that menu into the
+     * panel can even hide a button the program needs.  Such a program is named
+     * in the settings and keeps its menus to itself.
+     */
+    _appIsIgnored(win) {
+        const keys = ignoreKeys(this.ignoredApps);
+        if (!keys.size || !win)
+            return false;
+
+        const app = this._appOf(win);
+        const info = app && app.get_app_info ? app.get_app_info() : null;
+        const names = [
+            this._appNameOf(win),
+            win.get_wm_class ? (win.get_wm_class() || '') : '',
+            win.get_wm_class_instance ? (win.get_wm_class_instance() || '') : '',
+            app && app.get_id ? (app.get_id() || '') : '',
+            info && info.get_id ? (info.get_id() || '') : '',
+        ];
+
+        for (const name of names) {
+            // A desktop file id keeps its own suffix, which no one lists.
+            const stem = name.replace(/\.desktop$/i, '');
+            if (keys.has(ignoreKey(stem)))
+                return true;
+
+            // An application id ("io.github.lainsce.ThemeRoller") is matched
+            // by its last part as well.
+            const dot = stem.lastIndexOf('.');
+            if (dot !== -1 && keys.has(ignoreKey(stem.slice(dot + 1))))
+                return true;
+        }
+
+        return false;
+    }
+
+    /**
+     * _writeIgnoredApps:
+     * Hand the list of ignored programs to the GTK modules.
+     *
+     * The modules run inside the applications, where the applet's settings
+     * cannot be read, so the list is written next to them; Flatpak
+     * applications see that directory read-only, which is enough for them.
+     */
+    _writeIgnoredApps() {
+        try {
+            const path = GLib.build_filenamev([
+                GLib.get_user_data_dir(), 'cinnamon-globalmenu', 'ignored-apps.txt']);
+            const names = [];
+
+            for (const entry of String(this.ignoredApps || '').split(/[,\n]/)) {
+                const name = entry.trim();
+                if (name)
+                    names.push(name);
+            }
+
+            GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o755);
+            GLib.file_set_contents(path, names.length ? names.join('\n') + '\n' : '');
+        } catch (e) {
+            // Only the modules read the file; without it they keep showing menus.
+        }
+    }
+
+    /**
+     * _retryGtkMenu:
+     * Keep asking a window for its menu bar for a moment when none was found.
+     *
+     * Focus can change before the application has finished publishing its
+     * menus: LibreOffice replaces the Start Center with the document frame in
+     * the same window, so the lookup runs while the window advertises nothing
+     * yet.  Without this the panel keeps an empty menu bar until the focus
+     * changes again.
+     */
+    _retryGtkMenu(win, token, attempt) {
+        if (attempt >= 8)
+            return;
+
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => {
+            if (token !== this._lookupToken || this._window !== win || this._client)
+                return GLib.SOURCE_REMOVE;
+
+            if (this._loadGtkMenu(win, token, true)) {
+                this._optionsFallback = () => this._loadOptionsMenu(win, token,
+                    () => this._retryGtkMenu(win, token, 0));
+                return GLib.SOURCE_REMOVE;
+            }
+
+            this._retryGtkMenu(win, token, attempt + 1);
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    /**
+     * _retryMenuLookup:
+     * Keep looking for a window's menu bar for a moment after it got the focus.
+     *
+     * Programs publish their menus a little after their window appears, and
+     * they do it in different ways: Chrome and the other Chromium applications
+     * register with com.canonical.AppMenu.Registrar a moment late, a GTK
+     * application's menu model appears when its frame is ready, and Firefox
+     * takes a few seconds of starting up before its menu is there.  Every
+     * source is asked again, so a program is covered whatever it uses, and for
+     * as long as such a start takes (about twenty seconds).  Firefox in
+     * particular can take a while to register a window it is restoring, and a
+     * registration that arrived after the retries stopped left the panel empty
+     * until the focus changed.  Without this the
+     * panel shows only the application menu until the focus moves away and
+     * back, which makes the program look as if it had no menu bar at all.
+     */
+    _retryMenuLookup(win, token, attempt) {
+        if (attempt >= 50)
+            return;
+
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => {
+            if (token !== this._lookupToken || this._window !== win)
+                return GLib.SOURCE_REMOVE;
+
+            // A client that published no menu yet is not an answer: it may be
+            // a menu still on its way, or an export the application has
+            // already replaced.  A window id is reused when a window is closed
+            // and opened again, and the GTK4 module publishes the new window's
+            // menu under another path; without this the panel kept the old,
+            // empty client and showed only the application name until the
+            // focus changed.
+            if (this._client && this._client.getRoot().children.length)
+                return GLib.SOURCE_REMOVE;
+
+            const xid = windowXid(win);
+            if (!xid)
+                return GLib.SOURCE_REMOVE;
+
+            // Every source is asked once per attempt, without the longer
+            // retries of the first lookup, so one that appears later is picked
+            // up within half a second of it being there.
+            this._registrar.lookup(xid, (busName, path) => {
+                if (token !== this._lookupToken || this._window !== win)
+                    return;
+
+                if (busName && path) {
+                    if (!this._client || this._client._busName !== busName
+                            || this._client._menuPath !== path)
+                        this._loadClient(busName, path, win);
+                    return;
+                }
+
+                if (this._loadGtkMenu(win, token, true))
+                    return;
+
+                this._registrar.lookupOptions(xid, (optionsBus, optionsPath) => {
+                    if (token !== this._lookupToken || this._window !== win)
+                        return;
+
+                    if (optionsBus && optionsPath) {
+                        this._loadOptionsMenu(win, token, null, 1);
+                        return;
+                    }
+
+                    this._retryMenuLookup(win, token, attempt + 1);
+                });
+            });
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    /**
+     * _loadGtkMenu:
+     * Follow the window's GTK menu model, if it exports one.
+     *
+     * The window advertises the model's object path on its own bus name; Muffin
+     * exposes the pieces as window methods.
+     */
+    _loadGtkMenu(win, token, advertisedOnly) {
+        if (token !== this._lookupToken)
+            return false;
+
+        const busName = win.get_gtk_unique_bus_name ? win.get_gtk_unique_bus_name() : null;
+        const windowPath = win.get_gtk_window_object_path ? win.get_gtk_window_object_path() : null;
+
+        // The window says where its menu bar lives: GTK itself uses
+        // "<window object path>/menus/menubar", while appmenu-gtk3-module
+        // exports the in-window GtkMenuBar at "/org/appmenu/gtk/window/<n>".
+        // The module also handles plain GtkWindow applications, which have no
+        // window object path at all, so only the bus name and the menu path are
+        // required here.
+        const menubarPath = win.get_gtk_menubar_object_path
+            ? win.get_gtk_menubar_object_path()
+            : null;
+
+        // Callers that only want a menu the window really advertises stop here;
+        // the guessed path is tried after the Options menu.
+        if (advertisedOnly && !menubarPath)
+            return false;
+
+        const menuPath = menubarPath || (windowPath ? `${windowPath}/menus/menubar` : null);
+        if (!busName || !menuPath)
+            return false;
+        // Already following this very model.
+        if (this._client && this._client._busName === busName
+                && this._client._menuPath === menuPath)
+            return true;
+        this._releaseClient();
+        this._menuOwnerWindow = win;
+        this._menuOwnerAppName = this._appNameOf(win);
+        this._client = new GtkMenuClient(
+            busName,
+            menuPath,
+            {
+                window: windowPath,
+                app: win.get_gtk_application_object_path
+                    ? win.get_gtk_application_object_path() : null,
+            },
+            () => this._scheduleUpdate(),
+            // A window that advertises a menu bar has one; a path we only
+            // guessed may belong to an application that has no menu at all
+            // (header bar applications), so that is not worth many retries.
+            { retries: menubarPath ? 12 : 2 });
+        return true;
+    }
+
+    /**
+     * _loadOptionsMenu:
+     * Show the window's header bar menu as an "Options" menu.
+     *
+     * Applications built around a header bar have no menu bar to export; the
+     * globalmenu-options GTK module exports their hamburger menu and registers
+     * it with this applet's registry, keyed by window id.  @fallback runs when
+     * the window has no such menu.
+     */
+    _loadOptionsMenu(win, token, fallback, maxAttempts) {
+        const xid = windowXid(win);
+        if (!xid) {
+            if (fallback)
+                fallback();
+            return;
+        }
+
+        const limit = maxAttempts || 8;
+
+        // The GTK module registers the window a moment after it appears, so a
+        // window focused straight away has nothing registered yet.
+        let attempts = 0;
+
+        const attempt = () => {
+            if (token !== this._lookupToken)
+                return;
+
+            this._registrar.lookupOptions(xid, (busName, path) => {
+                if (token !== this._lookupToken)
+                    return;
+
+                if (busName && path) {
+                    // Already following this very export.
+                    if (this._client && this._client._busName === busName
+                            && this._client._menuPath === path)
+                        return;
+                    this._releaseClient();
+                    this._menuOwnerWindow = win;
+                    this._menuOwnerAppName = this._appNameOf(win);
+                    this._menuIsOptions = true;
+                    this._client = new GtkMenuClient(
+                        busName,
+                        path,
+                        {
+                            window: win.get_gtk_window_object_path
+                                ? win.get_gtk_window_object_path() : null,
+                            app: win.get_gtk_application_object_path
+                                ? win.get_gtk_application_object_path() : null,
+                        },
+                        () => this._scheduleUpdate(),
+                        { retries: 3 });
+                    return;
+                }
+
+                if (++attempts < limit) {
+                    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => {
+                        attempt();
+                        return GLib.SOURCE_REMOVE;
+                    });
+                    return;
+                }
+
+                if (fallback)
+                    fallback();
+            });
+        };
+
+        attempt();
+    }
+
+    _updateAppName() {
+        const app = this._appOf(this._window);
+        this._app = app;
+
+        const xid = windowXid(this._window);
+        const wmClass = this._window && this._window.get_wm_class
+            ? (this._window.get_wm_class() || '') : '';
+
+        let name = app ? (app.get_name() || '') : '';
+        const appId = app && app.get_id ? (app.get_id() || '') : '';
+
+        // A window the tracker could not match to a desktop file is named after
+        // its command ("App.py" for Linux Mint's System Information), and that
+        // window class is claimed by several desktop files, so the name can
+        // even belong to another program.  The process's command line and the
+        // desktop file of the window class name the program that is really in
+        // focus.  The window title is only used when neither does: it carries
+        // the document or project as well ("Hydrogen 1.2.0-beta - Untitled
+        // Song"), and a window of the same application may not even be named
+        // after it ("Mixer").  The Title menu wants the program alone.
+        if (appId.indexOf('window:') === 0 && !this._desktopFallback) {
+            const title = this._windowTitle();
+            const processName = this._processAppName(this._window);
+            const desktopName = wmClass ? this._desktopAppName(wmClass) : '';
+            if (processName)
+                name = processName;
+            else if (desktopName)
+                name = desktopName;
+            else if (title)
+                name = title;
+        }
+
+        // The window tracker falls back to an application named after the
+        // window's WM_CLASS once its window has been refocused
+        // ("libreoffice-writer" instead of "LibreOffice").  The name the panel
+        // already showed for this window, or the name of its desktop file, is
+        // better than that and keeps the menu stable across focus changes.
+        if (!name || name.toLowerCase() === wmClass.toLowerCase()) {
+            // The tracker only knows the window class ("codebuff-freebuff-desktop")
+            // when it cannot match the window to a desktop file.  The desktop
+            // file's name is the better one; a name remembered for the window is
+            // only a fallback, since the window id may have been used before.
+            const desktopName = wmClass ? this._desktopAppName(wmClass) : '';
+            if (desktopName)
+                name = desktopName;
+            else if (xid && this._appNames.has(xid))
+                name = this._appNames.get(xid);
+            else if (wmClass)
+                name = wmClass;
+        }
+
+        // System Settings opens every page in a window of the same application,
+        // with the page's name as the window title.  The page's own name is the
+        // one to show, not the name of the settings application.
+        if (name === 'System Settings') {
+            const title = this._windowTitle();
+            if (title && title !== name)
+                name = title;
+        }
+
+        // The application names itself in the title menu it exports ("DaVinci
+        // Resolve"), and that name says what the window title says only in its
+        // first part.  It is the name to show, whether the panel is looking at
+        // the application's window or at one of its dialogs.
+        const hostLabel = this._titleHost ? cleanLabel(this._titleHost.label || '').trim() : '';
+        if (hostLabel && isTitleMenuLabel(hostLabel, name.toLowerCase()))
+            name = hostLabel;
+
+        if (xid && name && name !== wmClass)
+            this._appNames.set(xid, name);
+
+        this._appNameText = name;
+        this._appLabel.set_text(name);
+
+        const appInfo = app && app.get_app_info ? app.get_app_info() : null;
+        const icon = appInfo && appInfo.get_icon ? appInfo.get_icon() : null;
+        // St.Icon warns for anything that is not a GIcon, and without an
+        // application (the desktop has focus) there is nothing to show anyway.
+        // The icon is dropped when the window has none: an application that
+        // does not register one (a child process of another program, or one
+        // that just does not export an icon) would otherwise keep the picture
+        // of the window that was in focus before it.  St does not take a null
+        // gicon, so the actor is hidden instead (see _syncAppearance).
+        this._appIconGIcon = icon instanceof Gio.Icon ? icon : null;
+        if (this._appIconGIcon)
+            this._appIcon.gicon = this._appIconGIcon;
+        this._recordRecentApp();
+        this.set_applet_tooltip(name || 'Cinnamon Global Menu');
+    }
+
+    // ---------------------------------------------------------------------
+    // Menu bar
+    // ---------------------------------------------------------------------
+
+    _loadClient(busName, path, win) {
+        this._releaseClient();
+        this._menuOwnerWindow = win || this._window;
+        this._menuOwnerAppName = this._appNameOf(this._menuOwnerWindow);
+        this._client = new MenuClient(busName, path, () => this._scheduleUpdate());
+    }
+
+    _clearAppMenu() {
+        this._cancelMenuSwitch();
+        this._releaseClient();
+        this._destroyMenus();
+    }
+
+    /**
+     * _releaseClient:
+     * Let go of the client the panel's menus come from, leaving the menus
+     * themselves where they are.
+     *
+     * A newly focused application publishes its menus a moment after its
+     * window gets the focus.  The menu controls have to go with the old client,
+     * but the menus on the panel do not: they stay up until the new client's
+     * tree arrives, so the panel does not go blank while applications are
+     * switched.
+     */
+    _releaseClient() {
+        if (this._updateId) {
+            GLib.source_remove(this._updateId);
+            this._updateId = 0;
+        }
+        this._menuOwnerWindow = null;
+        this._menuOwnerAppName = '';
+        // Clear the greyed-out style too, not just the flag: the labels are
+        // reused for the next application's menus, and a menu greyed out once
+        // would otherwise stay grey because the flag says it is active again.
+        this._inactive = false;
+        this._applyInactiveStyle();
+        this._menuIsOptions = false;
+        this._aboutItems = [];
+        this._aboutLabels = '';
+        this._preferenceItems = [];
+        this._preferenceLabels = '';
+        this._quitAccel = '';
+        this._appQuitsThroughClose = false;
+        this._titleHost = null;
+        this._titleHostSignature = '';
+        this._menuSignature = '';
+        if (this._client) {
+            this._client.destroy();
+            this._client = null;
+        }
+    }
+
+    /**
+     * _followWindow:
+     * Show @win's name, Title menu and menus without changing the panel twice.
+     *
+     * A window that has been focused before is remembered by the labels of the
+     * bar it showed (see _cachedBar): that bar is drawn straight away and
+     * refreshed when its menu tree arrives, so the panel changes in one step
+     * and needs no wait.  A window not seen before waits for its own menus, and
+     * the name and Title menu of the previous program stay until they arrive,
+     * so the panel still changes as a whole rather than name first and menus
+     * later.
+     */
+    _followWindow(win, token) {
+        const cached = this._cachedBar(win);
+
+        if (cached === null) {
+            this._pendingWindow = win;
+            this._beginMenuSwitch(token);
+            return;
+        }
+
+        this._adoptWindow();
+        this._buildBarFromLabels(cached);
+    }
+
+    /**
+     * _adoptWindow:
+     * Take the focused window's name, Title menu and icon as the panel's own.
+     *
+     * The menus themselves are built by _updateMenus as soon as their tree is
+     * there; this happens right before that in the same update when the window
+     * was not seen before, so the whole bar changes in one go.
+     */
+    _adoptWindow() {
+        this._pendingWindow = null;
+        this._updateAppName();
+        this._buildAppMenu();
+        this._syncAppearance();
+    }
+
+    /**
+     * _adoptPending:
+     * Adopt the focused window once its menus are there, or the switch ends.
+     */
+    _adoptPending() {
+        if (this._pendingWindow && this._pendingWindow === this._window)
+            this._adoptWindow();
+    }
+
+    /**
+     * _cachedBar:
+     * The labels of the menu bar @win showed the last time it was focused, or
+     * null when it has not been focused yet.  An empty list means it had none.
+     *
+     * Window ids are reused, so an entry only counts while the window class it
+     * was stored with is the class of the window asking for it.
+     */
+    _cachedBar(win) {
+        const xid = windowXid(win);
+        if (!xid)
+            return null;
+
+        const entry = this._barCache.get(xid);
+        if (!entry)
+            return null;
+
+        const wmClass = win.get_wm_class ? (win.get_wm_class() || '') : '';
+        if (entry.wmClass !== wmClass)
+            return null;
+
+        return entry.labels;
+    }
+
+    /**
+     * _rememberBar:
+     * Remember the labels of the bar @win shows, for the next time it is focused.
+     *
+     * Only the labels are kept: a menu's rows and the actions they run always
+     * come from the window's live menu client, so a remembered bar can be drawn
+     * early but can never act on a stale entry.  The list is bounded, so the
+     * applet does not grow with every window the session has seen.
+     */
+    _rememberBar(win, labels) {
+        const xid = windowXid(win);
+        if (!xid)
+            return;
+
+        const wmClass = win.get_wm_class ? (win.get_wm_class() || '') : '';
+        // Re-inserted so the map keeps evicting the least recently used window.
+        this._barCache.delete(xid);
+        this._barCache.set(xid, { wmClass: wmClass, labels: labels });
+
+        while (this._barCache.size > BAR_CACHE_MAX) {
+            const oldest = this._barCache.keys().next();
+            if (oldest.done)
+                break;
+            this._barCache.delete(oldest.value);
+        }
+    }
+
+    /**
+     * _beginMenuSwitch:
+     * Keep the previous application's menus up while @token's menus are found.
+     *
+     * The new tree replaces them as soon as it arrives.  An application with no
+     * menus at all (a plain window, a web app) never sends one, so the old menus
+     * are taken down after half a second rather than left showing another
+     * program's commands.
+     */
+    _beginMenuSwitch(token) {
+        this._cancelMenuSwitch();
+        this._switchToken = token;
+        this._switchPending = true;
+        this._switchId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, MENU_SWITCH_TIMEOUT_MS, () => {
+            this._switchId = 0;
+            if (this._switchToken !== this._lookupToken)
+                return GLib.SOURCE_REMOVE;
+
+            const pending = this._pendingWindow;
+            this._switchPending = false;
+
+            // The window's menus did not come in time: its name and Title menu
+            // are taken now, in the same step that takes the previous
+            // program's menus down (see _followWindow).
+            this._adoptPending();
+
+            // The menus still on the panel were built from the application
+            // that was focused before.  A program that publishes none of its
+            // own - a header bar program such as System Settings, whose
+            // exported menu bar is empty - never sends a tree to replace them,
+            // and the lookups can end without one as well, so they have to
+            // come down here: the panel would otherwise show this program's
+            // name above the previous program's commands.
+            if (this._menus.length > 0 && this._menusClient !== this._client)
+                this._destroyMenus();
+
+            // The window had no menu bar within the switch; the next time it is
+            // focused the panel starts from that rather than waiting again.
+            if (pending && pending === this._window)
+                this._rememberBar(pending, []);
+
+            this._scheduleUpdate();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _cancelMenuSwitch() {
+        if (this._switchId) {
+            GLib.source_remove(this._switchId);
+            this._switchId = 0;
+        }
+        this._switchPending = false;
+    }
+
+    /**
+     * _scheduleStartupRetry:
+     * Keep looking for the desktop window for a while after the applet starts.
+     *
+     * Cinnamon starts its applets before Nemo has drawn the desktop, so at login
+     * there is no window to take the menus from and nothing changes the focus
+     * afterwards: the panel would stay empty until the desktop was clicked.  The
+     * desktop window appears within a few seconds; the retries stop as soon as
+     * one is found, or when they run out if there is no desktop at all.
+     */
+    _scheduleStartupRetry() {
+        if (this._startupId || this._startupAttempts >= STARTUP_RETRIES)
+            return;
+
+        this._startupAttempts++;
+        this._startupId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, STARTUP_RETRY_MS, () => {
+            this._startupId = 0;
+            this._onFocusChanged();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _cancelStartupRetry() {
+        if (this._startupId) {
+            GLib.source_remove(this._startupId);
+            this._startupId = 0;
+        }
+        this._startupAttempts = 0;
+    }
+
+    _destroyMenus() {
+        for (const menu of this._menus) {
+            if (menu._refillId) {
+                GLib.source_remove(menu._refillId);
+                menu._refillId = 0;
+            }
+            if (menu.isOpen)
+                menu.close(false);
+            // The manager is shared with the system and application menus, so
+            // only this menu is taken out of it, not the manager itself.
+            if (this._menusManager)
+                this._menusManager.removeMenu(menu);
+            menu.destroy();
+        }
+        this._menus = [];
+        this._menusClient = null;
+        this._buttons = [];
+        this._menuSignatures = [];
+        this._menuSignature = '';
+        this._menubar.destroy_all_children();
+    }
+
+    _scheduleUpdate() {
+        if (this._updateId)
+            return;
+        this._updateId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, UPDATE_DELAY_MS, () => {
+            this._updateId = 0;
+            this._updateMenus();
+            return false;
+        });
+    }
+
+    /**
+     * _updateMenus:
+     * Refresh the menu bar from the client's tree. Existing menus are refilled
+     * in place so an open menu stays open while its contents change.
+     */
+    _updateMenus() {
+        this._adoptPending();
+
+        if (!this._client) {
+            this._destroyMenus();
+            this._syncVisibility();
+            return;
+        }
+
+        let allMenus = this._dedupeMenus(this._client.getRoot().children);
+        this._appHasIcons = menuHasIcons(this._client.getRoot());
+
+        // An application that exports its own title menu keeps it: the panel
+        // shows that menu as the Title menu instead of a second one of the same
+        // name, so it is taken out of the menu bar.
+        this._titleHost = this._findTitleHost(allMenus);
+        if (this._titleHost) {
+            allMenus = allMenus.filter(item => item !== this._titleHost);
+            this._applyTitleHostName();
+        }
+
+        // The Title menu follows the rows of that menu, so it is built again
+        // when they change (an application adds "Check for Updates" late, for
+        // one).
+        const hostSignature = this._titleHost
+            ? this._treeSignature(this._titleHost.children) : '';
+        if (hostSignature !== this._titleHostSignature) {
+            this._titleHostSignature = hostSignature;
+            this._buildAppMenu();
+        }
+
+        allMenus = this._syncHelpMenu(allMenus);
+        this._syncAboutItems(allMenus);
+        this._syncPreferences(allMenus);
+        this._syncQuitItem(allMenus);
+        allMenus = this._categorizeHamburgerMenu(allMenus);
+
+        // Menus whose only entries stay out of the menu (About lives in the
+        // application menu, Quit there as well) would open empty.
+        const items = allMenus.filter(item => this._showsItems(item));
+
+        // What this window's bar holds, for the next time it is focused: the
+        // panel draws it straight away then instead of waiting for this tree.
+        this._rememberBar(this._window, items.map(item => item.label || ''));
+
+        // The previous application's menus are not this window's: as soon as
+        // its own tree says it has none, they come down, rather than waiting
+        // for the switch to end.
+        if (items.length === 0 && this._menus.length > 0
+                && this._menusClient !== this._client)
+            this._destroyMenus();
+
+        // A model can come back empty for a moment while the application
+        // publishes a new one: LibreOffice replaces the Start Center with the
+        // document frame in the same window, and the menu bar is empty until
+        // the new frame has published its menus.  Subscribe again once before
+        // deciding the window has no menu bar at all.
+        if (items.length > 0) {
+            this._resubscribed = false;
+            // The new application's menus are here: they replace the ones the
+            // panel kept up during the switch.
+            this._cancelMenuSwitch();
+        } else if (!this._resubscribed && this._window) {
+            this._resubscribed = true;
+            if (this._loadGtkMenu(this._window, this._lookupToken, true)) {
+                // The window already existed, so an Options menu would have been
+                // registered by now: one look is enough before going back to the
+                // menu bar, which keeps the gap short while a frame is replaced.
+                this._optionsFallback = () => this._loadOptionsMenu(this._window,
+                    this._lookupToken, () => this._retryGtkMenu(this._window,
+                        this._lookupToken, 0), 2);
+                return;
+            }
+        }
+
+        // A menu bar with no top level items is not a menu bar: header bar
+        // applications get one from appmenu-gtk3-module even though their
+        // menus live in a hamburger button.
+        if (items.length === 0 && this._optionsFallback) {
+            const fallback = this._optionsFallback;
+            this._optionsFallback = null;
+            this._releaseClient();
+            fallback();
+            return;
+        }
+
+        // The application has not published its menus yet: the previous ones
+        // stay up until it does, or until the switch times out.
+        if (items.length === 0 && this._switchPending) {
+            this._syncVisibility();
+            return;
+        }
+
+        // Applications that push an unchanged tree would otherwise make the
+        // panel rebuild its menus, which closes whichever menu is open.
+        const signature = this._treeSignature(items);
+        if (signature === this._menuSignature && items.length === this._menus.length) {
+            this._menusClient = this._client;
+            this._syncVisibility();
+            return;
+        }
+        this._menuSignature = signature;
+        // The bar on the panel is the current client's, whether its menus are
+        // built again or only relabelled; a switch later knows by this that it
+        // is another window's and can take it down.
+        this._menusClient = this._client;
+
+        if (items.length !== this._menus.length) {
+            this._rebuildMenus(items);
+            return;
+        }
+
+        for (let i = 0; i < items.length; i++) {
+            const label = this._buttons[i].get_child();
+            if (label)
+                label.set_text(cleanLabel(items[i].label));
+            items[i].__client = this._client;
+            this._queuePopulate(items[i], this._menus[i], i);
+        }
+        this._syncVisibility();
+    }
+
+    /**
+     * _queuePopulate:
+     * Show @item's rows in @menu, now if the menu is open and when it opens
+     * otherwise.
+     *
+     * A menu whose rows have not changed is left alone: an application that
+     * reports a change every time a command becomes available would otherwise
+     * have every row of every menu built again for it.
+     */
+    _queuePopulate(item, menu, index) {
+        const signature = this._itemSignature(item);
+        if (signature === this._menuSignatures[index] && menu._prepareOpen === null)
+            return;
+
+        this._menuSignatures[index] = signature;
+        const fill = () => this._populate(item, menu._section);
+
+        if (menu.isOpen) {
+            // Not while the menu is being swept through: wait until the tree
+            // has stopped changing.  If the menu closes first, the rows are
+            // rebuilt when it is opened again instead.
+            menu._prepareOpen = fill;
+            if (menu._refillId)
+                GLib.source_remove(menu._refillId);
+            menu._refillId = GLib.timeout_add(GLib.PRIORITY_DEFAULT,
+                OPEN_MENU_REFILL_DELAY_MS, () => {
+                    menu._refillId = 0;
+                    if (menu.isOpen) {
+                        menu._prepareOpen = null;
+                        fill();
+                    }
+                    return GLib.SOURCE_REMOVE;
+                });
+            return;
+        }
+
+        menu._prepareOpen = fill;
+    }
+
+    /**
+     * _showsItems:
+     * Whether a menu built from @item would show a row.
+     *
+     * Entries that stay out of a menu (Quit, which lives in the application
+     * menu, and "About ...", which is shown there instead) do not count, and
+     * neither do separators or sections left empty: a menu whose only entry
+     * was the About item would otherwise open as an empty popup.
+     */
+    _showsItems(item, nested) {
+        for (const child of item.children) {
+            if (!child.visible)
+                continue;
+            if (child.type === 'separator')
+                continue;
+
+            // Entries that move to the application menu are left out of the
+            // menu they were in, but only at the top level: the same label
+            // inside a submenu means something else (see _collectMenuItems).
+            if (!nested && (child.__about || child.__settings
+                    || (this._appMenuHasQuit && this._liftsQuitItem(child))))
+                continue;
+
+            if (isBlankItem(child))
+                continue;
+
+            // A section or a submenu shows a row for what is inside it.
+            if (child.childrenDisplay === 'section'
+                    || (child.children && child.children.length)) {
+                const submenu = child.childrenDisplay !== 'section';
+                if (this._showsItems(child, nested || submenu))
+                    return true;
+                continue;
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
+    /**
+     * _syncAboutItems:
+     * Find every "About ..." entry and show them at the top of the application
+     * menu, where macOS keeps them, instead of leaving them buried in Help or
+     * the hamburger menu.  The entries are skipped where they were.
+     */
+    _syncAboutItems(items) {
+        const found = [];
+        this._collectMenuItems(items, isAboutItem, found);
+
+        const labels = found.map(item => cleanLabel(item.label)).join('\u0004');
+        for (const item of found)
+            item.__about = this._liftsAppEntries();
+
+        this._aboutItems = found;
+        if (labels !== this._aboutLabels) {
+            this._aboutLabels = labels;
+            this._buildAppMenu();
+        }
+    }
+
+    /**
+     * _collectMenuItems:
+     * The entries of the top-level menus of @items that @matches accepts.
+     *
+     * Only rows of a top-level menu are collected: a section shows its rows in
+     * that same menu, so it is looked through, but a submenu is a menu of its
+     * own and its entries stay where they are.  An entry inside one can mean
+     * something else than its label suggests - OpenLP's *Import → Settings*
+     * imports settings from an older version rather than opening the
+     * preferences.
+     */
+    _collectMenuItems(items, matches, found) {
+        for (const menu of items) {
+            if (menu.children)
+                this._collectEntries(menu.children, matches, found);
+        }
+    }
+
+    _collectEntries(entries, matches, found) {
+        for (const item of entries) {
+            if (isLeafItem(item) && matches(item)) {
+                const label = cleanLabel(item.label);
+                if (!found.some(other => cleanLabel(other.label) === label))
+                    found.push(item);
+                continue;
+            }
+
+            if (item.childrenDisplay === 'section' && item.children && item.children.length)
+                this._collectEntries(item.children, matches, found);
+        }
+    }
+
+    /**
+     * _syncPreferences:
+     * Lift the application's settings entries out of the menus they live in
+     * (usually Edit, Tools or the hamburger menu) into the application menu,
+     * where macOS keeps "Settings…".
+     */
+    _syncPreferences(items) {
+        const found = [];
+        this._collectMenuItems(items, isPreferenceItem, found);
+
+        const labels = found.map(item => cleanLabel(item.label)).join('\u0004');
+        for (const item of found)
+            item.__settings = this._liftsAppEntries();
+
+        this._preferenceItems = found;
+        if (labels !== this._preferenceLabels) {
+            this._preferenceLabels = labels;
+            this._buildAppMenu();
+        }
+    }
+
+    /**
+     * _syncQuitItem:
+     * The keybinding of the entry the panel's Quit stands in for.
+     *
+     * The application's own Quit is taken out of its menu, and the panel's
+     * Quit takes its place in the Title menu.  The shortcut the application
+     * labels that entry with has to move with it, or the panel would be the one
+     * place where it is not mentioned.  Only an entry that stays out of its
+     * menu is used: an application that exports a title menu keeps its own
+     * Quit there, with its keybinding, and leaves the panel's out of it.
+     *
+     * A Close entry is only taken out of its menu when the application has no
+     * Quit or Exit of its own (see _liftsQuitItem), and then its shortcut moves
+     * to the panel's Quit like the one of any other entry it replaces.
+     */
+    _syncQuitItem(items) {
+        if (this._titleHost)
+            return;
+
+        const found = [];
+        this._collectMenuItems(items, isQuitItem, found);
+
+        // An application with no Quit or Exit of its own quits by closing its
+        // windows, so there its Close entry stands in for Quit: that is the row
+        // the panel's Quit replaces, and the shortcut that comes with it.  An
+        // application that has a Quit of its own keeps its Close where it put
+        // it (see _liftsQuitItem).
+        const throughClose = found.length === 0;
+        const closes = [];
+        if (throughClose)
+            this._collectMenuItems(items, isCloseItem, closes);
+
+        const quit = found[found.length - 1] || closes[closes.length - 1];
+        const accel = quit && quit.accel ? quit.accel : '';
+
+        if (accel === this._quitAccel && throughClose === this._appQuitsThroughClose)
+            return;
+
+        this._appQuitsThroughClose = throughClose;
+        this._quitAccel = accel;
+        this._buildAppMenu();
+    }
+
+    /**
+     * _categorizeHamburgerMenu:
+     * Sort the rows of a hamburger menu into the menus a menu bar has.
+     *
+     * A header bar application puts every command in one menu button: saving
+     * next to copying next to zooming.  macOS keeps those commands in File, Edit
+     * and View, and its help, shortcuts and feedback entries in Help, so the
+     * panel shows them there instead of as one long Options menu.  An entry
+     * whose label names none of them stays in Options.
+     */
+    _categorizeHamburgerMenu(items) {
+        if (!this._menuIsOptions)
+            return items;
+
+        // The export wraps the hamburger's rows in one menu called Options.  A
+        // Help menu may already stand next to it (the one this applet builds
+        // for the keyboard shortcuts, or the application's own); anything else
+        // means these are real menus, which are left as they are.
+        const index = items.findIndex(item => item.type === 'submenu'
+            && /^options$/i.test(cleanLabel(item.label || '')));
+        if (index === -1)
+            return items;
+
+        const foreign = items.some((item, i) => i !== index && item.type !== 'separator'
+            && !/^help$/i.test(cleanLabel(item.label || '')));
+        if (foreign)
+            return items;
+
+        const host = items[index];
+        if (!(host.children || []).length)
+            return items;
+
+        const groups = new Map();
+        for (const menu of HAMBURGER_MENUS)
+            groups.set(menu.label, []);
+        groups.set('Help', []);
+        const rest = [];
+        let moved = false;
+
+        const visit = entries => {
+            for (const entry of entries) {
+                if (!entry.visible)
+                    continue;
+                if (entry.type === 'separator') {
+                    rest.push(entry);
+                    continue;
+                }
+                // A section shows its rows in the same menu, so it is looked
+                // through; a submenu is an entry of its own.
+                if (entry.childrenDisplay === 'section' && entry.children) {
+                    visit(entry.children);
+                    continue;
+                }
+
+                // Help goes to a Help menu, built here unless the application
+                // has one already (then _syncHelpMenu fills that one).
+                if (isHelpContentItem(entry) || isHelpItem(entry)) {
+                    groups.get('Help').push(entry);
+                    moved = true;
+                    continue;
+                }
+
+                const label = hamburgerMenuLabel(entry);
+                if (!label) {
+                    rest.push(entry);
+                    continue;
+                }
+                groups.get(label).push(entry);
+                moved = true;
+            }
+        };
+
+        visit(host.children);
+
+        if (!moved)
+            return items;
+
+        const menus = [];
+        for (const menu of HAMBURGER_MENUS) {
+            const entries = groups.get(menu.label);
+            if (entries.length === 0)
+                continue;
+
+            menus.push({
+                type: 'submenu',
+                id: 0,
+                label: menu.label,
+                visible: true,
+                enabled: true,
+                childrenDisplay: 'submenu',
+                children: entries,
+            });
+        }
+
+        // Whatever the File, Edit and View menus did not take stays where it
+        // was, in Options.
+        const remaining = this._trimSeparators(rest);
+        if (remaining.length > 0)
+            menus.push(copyMenuItem(host, remaining));
+
+        // Help is the last menu, as it is in a menu bar, never before Options.
+        const help = groups.get('Help');
+        if (help.length > 0) {
+            menus.push({
+                type: 'submenu',
+                id: 0,
+                label: 'Help',
+                visible: true,
+                enabled: true,
+                childrenDisplay: 'submenu',
+                children: this._trimSeparators(help),
+            });
+        }
+
+        const kept = items.slice();
+        kept.splice(index, 1, ...menus);
+        return kept;
+    }
+
+    /**
+     * _syncHelpMenu:
+     * Give the application a Help menu when it has none, and put the entries
+     * that belong there in it: the keyboard shortcuts and the documentation.
+     *
+     * A header bar menu (which the panel shows as Options) and some menu bars
+     * keep "Help" as an entry of another menu.  macOS keeps a Help menu of its
+     * own at the right end of the menu bar, so the entry is lifted out into one
+     * and skipped where it was.  The hamburger menu's "Keyboard shortcuts" and
+     * "Documentation" entries belong in Help too, whether the menu exists
+     * already or is built around it.
+     */
+    _syncHelpMenu(items) {
+        // A Help menu of the application's own is where those entries go as
+        // well; one is only built when the application has neither.
+        const existing = items.find(item => item.type !== 'separator'
+            && /^help$/i.test(cleanLabel(item.label || '')));
+
+        const moved = [];       // the entry that opens Help
+        const helpEntries = []; // "Keyboard shortcuts" and "Documentation"
+
+        let kept = items.map(item => existing && item === existing
+            ? item
+            : this._splitHelpItems(item, moved, helpEntries));
+
+        if (existing) {
+            if (helpEntries.length === 0)
+                return items;
+
+            kept = kept.map(item => item === existing
+                ? this._appendHelpEntries(item, helpEntries) : item);
+            return kept;
+        }
+
+        if (moved.length === 0 && helpEntries.length === 0)
+            return items;
+
+        kept.push({
+            type: 'submenu',
+            id: 0,
+            label: 'Help',
+            visible: true,
+            enabled: true,
+            childrenDisplay: 'submenu',
+            children: this._trimSeparators(moved.concat(helpEntries)),
+        });
+        return kept;
+    }
+
+    /**
+     * _splitHelpItems:
+     * A copy of @item without its Help entry, which moves to @moved, and
+     * without the entries that belong in Help ("Keyboard shortcuts",
+     * "Documentation"), which move to @helpEntries.
+     *
+     * The client's own tree is left untouched, so the entries are found again
+     * on the next update even when the tree is served from the client's cache.
+     */
+    _splitHelpItems(item, moved, helpEntries) {
+        if (!item.children || item.children.length === 0)
+            return item;
+
+        const children = [];
+        let changed = false;
+
+        for (const child of item.children) {
+            if (isHelpItem(child)) {
+                moved.push(child);
+                changed = true;
+                continue;
+            }
+            if (isHelpContentItem(child)) {
+                helpEntries.push(child);
+                changed = true;
+                continue;
+            }
+
+            const copy = this._splitHelpItems(child, moved, helpEntries);
+            if (copy !== child)
+                changed = true;
+            children.push(copy);
+        }
+
+        if (!changed)
+            return item;
+
+        return copyMenuItem(item, this._trimSeparators(children));
+    }
+
+    /**
+     * _appendHelpEntries:
+     * A copy of a Help menu with @entries at its end, under a separator.
+     *
+     * An entry the menu already has is not added twice: applications that
+     * publish "Keyboard shortcuts" or "Documentation" in the hamburger menu
+     * and in Help would otherwise show it once more.
+     */
+    _appendHelpEntries(helpMenu, entries) {
+        const children = (helpMenu.children || []).slice();
+        const labels = new Set(children.map(child => cleanLabel(child.label || '')));
+        const added = entries.filter(entry => !labels.has(cleanLabel(entry.label || '')));
+
+        if (added.length === 0)
+            return helpMenu;
+
+        if (children.length > 0 && children[children.length - 1].type !== 'separator') {
+            children.push({
+                type: 'separator',
+                id: 0,
+                visible: true,
+                enabled: false,
+                children: [],
+            });
+        }
+        children.push(...added);
+
+        return copyMenuItem(helpMenu, children);
+    }
+
+    /**
+     * _trimSeparators:
+     * Separators left doubled or at an end by a removed entry.
+     */
+    _trimSeparators(children) {
+        const kept = [];
+
+        for (const child of children) {
+            if (child.type === 'separator'
+                    && (kept.length === 0 || kept[kept.length - 1].type === 'separator'))
+                continue;
+            kept.push(child);
+        }
+
+        while (kept.length > 0 && kept[kept.length - 1].type === 'separator')
+            kept.pop();
+
+        return kept;
+    }
+
+    _rebuildMenus(items) {
+        this._destroyMenus();
+
+        if (this._client) {
+            this._menusClient = this._client;
+            for (const item of items) {
+                item.__client = this._client;
+                this._addMenuButton(item);
+            }
+        }
+
+        this._applyInactiveStyle();
+        this._syncVisibility();
+        this._syncButtonsReactive();
+    }
+
+    /**
+     * _buildBarFromLabels:
+     * Draw a bar from what a window showed the last time it was focused.
+     *
+     * The buttons appear at once, so a switch needs no wait; their rows are
+     * filled from the window's live menu tree when it arrives (see
+     * _queuePopulate), which is also what makes them run the window's own
+     * actions.  An empty list takes the previous program's bar down.
+     */
+    _buildBarFromLabels(labels) {
+        this._destroyMenus();
+
+        for (const label of labels) {
+            this._addMenuButton({
+                type: 'submenu',
+                id: 0,
+                label: label,
+                visible: true,
+                enabled: true,
+                childrenDisplay: 'submenu',
+                children: [],
+                __client: null,
+            });
+        }
+
+        this._applyInactiveStyle();
+        this._syncVisibility();
+        this._syncButtonsReactive();
+    }
+
+    /**
+     * _addMenuButton:
+     * One button of the menu bar and the menu it opens.
+     */
+    _addMenuButton(item) {
+        const button = new St.Button({
+            style_class: 'globalmenu-menu-button applet-box',
+            reactive: true,
+            can_focus: true,
+            track_hover: true,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        button.set_child(new St.Label({
+            style_class: 'globalmenu-menu-label',
+            text: cleanLabel(item.label),
+            y_align: Clutter.ActorAlign.CENTER,
+        }));
+        button.set_alignment(St.Align.MIDDLE, St.Align.MIDDLE);
+
+        const menu = new GlobalMenuPopup(button, this._panelOrientation);
+        menu.connect('open-state-changed', (m, open) => {
+            if (open) {
+                button.add_style_class_name('globalmenu-open');
+                this._notifyOpened(item);
+            } else {
+                button.remove_style_class_name('globalmenu-open');
+                this._notifyClosed(item);
+                this._syncButtonHover();
+            }
+        });
+
+        // Built when the menu is first opened (see _queuePopulate): a menu bar
+        // of this size takes a second to build in full, and most of its menus
+        // are never opened.
+        menu._prepareOpen = () => this._populate(item, menu._section);
+        this._menuSignatures[this._menus.length] = this._itemSignature(item);
+
+        this._menusManager.addMenu(menu);
+        button.connect('clicked', () => menu.toggle());
+
+        this._menubar.add(button, { y_fill: true });
+        this._menus.push(menu);
+        this._buttons.push(button);
+        return menu;
+    }
+
+    /**
+     * _dedupeMenus:
+     * The top level entries of a menu bar: one per label, no separators.
+     *
+     * Some applications publish the same menus more than once - LibreOffice's
+     * Start Center exports its File/Tools/Help bar in two model sections - which
+     * would put every menu on the panel twice.  A menu bar has no separators
+     * between its menus either.
+     */
+    _dedupeMenus(items) {
+        const seen = new Set();
+        const kept = [];
+
+        for (const item of items) {
+            // A menu the application has switched off (DaVinci Resolve's
+            // Accessories is one) is not part of its menu bar.
+            if (!item.visible)
+                continue;
+
+            const label = item.type === 'separator' ? '' : cleanLabel(item.label || '');
+            if (!label || seen.has(label))
+                continue;
+
+            seen.add(label);
+            kept.push(item);
+        }
+
+        return kept;
+    }
+
+    /**
+     * _treeSignature:
+     * A cheap description of everything the panel shows for a menu tree, used
+     * to skip updates that would change nothing.
+     */
+    _treeSignature(items) {
+        return items.map(item => this._itemSignature(item)).join('\u0003');
+    }
+
+    _itemSignature(item) {
+        if (item.type === 'separator')
+            return '-';
+
+        return [item.label, item.type, item.enabled ? 1 : 0, item.toggleState ? 1 : 0,
+            item.accel || '', item.iconKey || item.iconName || this._entryIconName(item),
+            item.children.map(child => this._itemSignature(child)).join('\u0002')]
+            .join('\u0001');
+    }
+
+    _populate(item, container, nested, iconColumn) {
+        container.removeAll();
+
+        if (iconColumn === undefined)
+            iconColumn = this._usesIconColumn(item);
+
+        const rows = [];
+
+        for (const child of item.children) {
+            if (!child.visible)
+                continue;
+
+            // Which client's tree this row belongs to, so a menu that is still
+            // on the panel during a switch cannot act on the new application.
+            child.__client = this._client;
+
+            // Entries that move to the application menu (About, the
+            // preferences, and Quit/Exit, whose job the Title menu's Quit takes
+            // over) are left out of their menu, but only at the top level:
+            // inside a submenu the same label means something else.
+            if (!nested && (child.__about || child.__settings
+                    || (this._appMenuHasQuit && this._liftsQuitItem(child))))
+                continue;
+
+            // An entry with no text and no picture shows nothing; applications
+            // keep such placeholders in their trees (the first row of DaVinci
+            // Resolve's Help menu is one), and a blank row in a menu reads as a
+            // fault.
+            if (isBlankItem(child))
+                continue;
+
+            const shellItem = this._createShellItem(child, nested, iconColumn);
+            if (!shellItem)
+                continue;
+
+            // Separators are dropped at the ends of a menu and next to each
+            // other, which leaves the ones that divide its groups.
+            const separator = child.type === 'separator';
+            if (separator && (rows.length === 0 || rows[rows.length - 1].separator))
+                continue;
+
+            rows.push({ item: shellItem, separator });
+        }
+
+        while (rows.length > 0 && rows[rows.length - 1].separator)
+            rows.pop();
+
+        for (const row of rows)
+            container.addMenuItem(row.item);
+    }
+
+    _createShellItem(item, nested, iconColumn) {
+        if (item.type === 'separator')
+            return new PopupMenu.PopupSeparatorMenuItem();
+
+        if (item.childrenDisplay === 'section') {
+            const section = new PopupMenu.PopupMenuSection();
+            this._populate(item, section, nested, iconColumn);
+            return section;
+        }
+
+        if (item.children.length > 0 || item.childrenDisplay === 'submenu') {
+            const submenuItem = new PopupMenu.PopupSubMenuMenuItem(cleanLabel(item.label));
+            this._addSubMenuIcon(submenuItem, item, iconColumn);
+            this._populate(item, submenuItem.menu, true);
+            submenuItem.menu.connect('open-state-changed', (menu, open) => {
+                if (open)
+                    this._notifyOpened(item);
+                else
+                    this._notifyClosed(item);
+
+                // A submenu changes the height of the menu it is in, which may
+                // need its scroll bar now, or no longer.
+                const top = menu._getTopMenu ? menu._getTopMenu() : null;
+                if (top && top.scheduleScrollbarSync)
+                    top.scheduleScrollbarSync();
+            });
+            if (!item.enabled)
+                submenuItem.setSensitive(false);
+            return submenuItem;
+        }
+
+        const menuItem = new PopupMenu.PopupIndicatorMenuItem(cleanLabel(item.label));
+
+        const accel = formatAccel(item.accel);
+        if (accel) {
+            menuItem.setAccel(accel);
+            menuItem._accel.add_style_class_name('globalmenu-accel');
+        }
+
+        if (item.toggleType === 'checkmark' || item.toggleType === 'radio') {
+            this._applyOrnament(menuItem, item);
+        } else if (iconColumn) {
+            const gicon = iconGIcon(item);
+            const iconName = item.iconName || this._entryIconName(item);
+            if (gicon)
+                menuItem.setGIcon(gicon);
+            else if (iconName)
+                menuItem.setIconName(iconName);
+            else if (menuItem._icon)
+                this._useIconSlot(menuItem._icon);
+        }
+
+        // A menu with no icons at all starts its text at the left edge instead
+        // of leaving the icon column empty.  The column has to be taken out of
+        // the row, not just hidden: the row would still be spaced for it, and
+        // the text would sit one spacing to the right of a submenu title.
+        if (iconColumn)
+            menuItem._ornament.set_width(this._menuSlotSize());
+        else
+            menuItem.removeActor(menuItem._ornament);
+
+        if (!item.enabled)
+            menuItem.setSensitive(false);
+
+        menuItem.connect('activate', () => this._activateItem(item));
+        return menuItem;
+    }
+
+    /**
+     * _usesIconColumn:
+     * Whether a menu needs the leading icon column.
+     *
+     * A menu whose rows have no icon at all puts its text at the left edge, so
+     * nothing is reserved for an icon that is not there.  A check box or a
+     * radio button does need the column, and so does a submenu whose title has
+     * an icon.
+     */
+    _usesIconColumn(menu) {
+        return (menu.children || []).some(child => {
+            if (!child.visible || child.type === 'separator')
+                return false;
+
+            return child.toggleType === 'checkmark' || child.toggleType === 'radio'
+                || !!iconGIcon(child) || !!child.iconName || !!this._entryIconName(child);
+        });
+    }
+
+    /**
+     * _menuSlotSize:
+     * Width of the leading column every menu row shares.
+     *
+     * The theme draws a menu icon smaller than a check box, so a row would
+     * otherwise start its text at a different place depending on whether it
+     * has an icon, a check mark or neither.  Both sizes are measured once from
+     * the theme; the larger one keeps every kind of row in line.
+     */
+    _menuSlotSize() {
+        if (this._slotSize > 0)
+            return this._slotSize;
+
+        const icon = new St.Icon({
+            style_class: 'popup-menu-icon',
+            icon_name: 'open-menu-symbolic',
+            opacity: 0,
+        });
+        const check = new CheckBox.CheckButton(null, {}, false);
+        let iconWidth = 0;
+        let checkWidth = 0;
+
+        Main.uiGroup.add_child(icon);
+        check.actor.opacity = 0;
+        Main.uiGroup.add_child(check.actor);
+        try {
+            iconWidth = icon.get_preferred_width(-1)[1];
+            checkWidth = check.actor.get_preferred_width(-1)[1];
+        } finally {
+            icon.destroy();
+            check.actor.destroy();
+        }
+
+        this._slotSize = Math.max(iconWidth, checkWidth, 1);
+        return this._slotSize;
+    }
+
+    /**
+     * _entryIconName:
+     * The icon of a row of an application that sends no icons at all.
+     */
+    _entryIconName(item) {
+        if (this._appHasIcons)
+            return '';
+
+        return fallbackIconName(item.label);
+    }
+
+    /**
+     * _useIconSlot:
+     * Reserve the leading icon column of a row that has no icon.
+     *
+     * Cinnamon moves the text past the leading actor and the theme's spacing,
+     * so an empty icon would leave this row's text short of the rows that do
+     * have one.  A transparent icon keeps the column the same width.
+     */
+    _useIconSlot(icon) {
+        icon.icon_name = 'open-menu-symbolic';
+        icon.opacity = 0;
+    }
+
+    /**
+     * _addSubMenuIcon:
+     * Give a submenu title the same leading icon column as a normal item.
+     *
+     * PopupSubMenuMenuItem puts its label first, with no leading actor, so its
+     * text sat one spacing (and, once icons are shown, one icon) to the left of
+     * every other row.  The arrow stays at the end of the row.
+     */
+    _addSubMenuIcon(submenuItem, item, iconColumn) {
+        if (!iconColumn)
+            return;
+
+        const slot = new St.Bin({ width: this._menuSlotSize() });
+        const icon = new St.Icon({ style_class: 'popup-menu-icon' });
+
+        const gicon = iconGIcon(item);
+        const iconName = item.iconName || this._entryIconName(item);
+        if (gicon)
+            icon.gicon = gicon;
+        else if (iconName)
+            icon.icon_name = iconName;
+        else {
+            icon.icon_name = 'open-menu-symbolic';
+            icon.opacity = 0;
+        }
+
+        slot.child = icon;
+        submenuItem.addActor(slot, { span: 0, position: 0 });
+    }
+
+    /**
+     * _applyOrnament:
+     * Show a check box or radio button for a toggle item.
+     *
+     * PopupIndicatorMenuItem.setOrnament() builds its CheckButton with the
+     * arguments in the wrong order on Cinnamon 6.x (CheckButton takes the
+     * checked state first), so a checked item is drawn unchecked; the state is
+     * set again here.
+     */
+    _applyOrnament(menuItem, item) {
+        const ornamentType = item.toggleType === 'checkmark'
+            ? PopupMenu.OrnamentType.CHECK
+            : PopupMenu.OrnamentType.DOT;
+        menuItem.setOrnament(ornamentType, item.toggleState);
+
+        const ornament = menuItem._ornament;
+        const delegate = ornament && ornament.child ? ornament.child._delegate : null;
+        if (delegate && typeof delegate.setToggleState === 'function')
+            delegate.setToggleState(item.toggleState);
+    }
+
+    _activateItem(item) {
+        // A row built for the previous application means different things in the
+        // new one.  While the menu bar is switching, its menus stay up but its
+        // rows must not run in the application that has just been focused.
+        if (!this._client || item.__client !== this._client)
+            return;
+        this._client.sendEvent(item.id, 'clicked', new GLib.Variant('i', 0),
+            global.get_current_time());
+        this._watchActionWindow(this._window);
+    }
+
+    /**
+     * _watchActionWindow:
+     * Bring a window that the application opens for a menu entry to the front.
+     *
+     * Activating the entry from the panel runs it over D-Bus, so no user event
+     * reaches the application and the window it creates gets the application's
+     * old user time.  Muffin takes that as a window opened without the user's
+     * asking and keeps it behind the window the menu came from (Update
+     * Manager's View -> Linux Kernels opens that way).  Activating it here is
+     * what the application's own menu, and the window list, do to it.
+     */
+    _watchActionWindow(source) {
+        if (this._actionWatchId) {
+            GLib.source_remove(this._actionWatchId);
+            this._actionWatchId = 0;
+        }
+        if (!source)
+            return;
+
+        const pid = source.get_pid ? source.get_pid() : 0;
+        const wmClass = source.get_wm_class ? (source.get_wm_class() || '') : '';
+        const known = new Set(this._mappedWindows());
+        let attempts = 0;
+        const maxAttempts = Math.ceil(ACTION_WINDOW_WATCH_MS / ACTION_WINDOW_POLL_MS);
+
+        this._actionWatchId = GLib.timeout_add(GLib.PRIORITY_DEFAULT,
+            ACTION_WINDOW_POLL_MS, () => {
+                attempts++;
+
+                for (const win of this._mappedWindows()) {
+                    if (known.has(win) || win === source)
+                        continue;
+                    if (!this._windowFromAction(win, pid, wmClass))
+                        continue;
+                    // A window that is not on screen yet cannot be activated;
+                    // keep looking, the application may map it a moment later.
+                    if (!win.get_compositor_private())
+                        continue;
+
+                    try {
+                        Main.activateWindow(win, global.get_current_time());
+                    } catch (e) {
+                        // The window went away again before it could be raised.
+                    }
+                    this._actionWatchId = 0;
+                    return GLib.SOURCE_REMOVE;
+                }
+
+                if (attempts >= maxAttempts) {
+                    this._actionWatchId = 0;
+                    return GLib.SOURCE_REMOVE;
+                }
+                return GLib.SOURCE_CONTINUE;
+            });
+    }
+
+    /**
+     * _mappedWindows:
+     * The windows that are on screen.  Cinnamon keeps an actor for each of
+     * them, created when the window is mapped, which is also when a window can
+     * be activated.
+     */
+    _mappedWindows() {
+        const windows = [];
+        for (const actor of global.get_window_actors()) {
+            if (actor.meta_window)
+                windows.push(actor.meta_window);
+        }
+        return windows;
+    }
+
+    /**
+     * _windowFromAction:
+     * Whether a window that appeared belongs to the application whose menu was
+     * just used.  The process is the precise answer; the window class covers
+     * windows that publish no process id.
+     */
+    _windowFromAction(win, pid, wmClass) {
+        const type = win.get_window_type ? win.get_window_type() : null;
+        if (type === Meta.WindowType.DESKTOP || type === Meta.WindowType.DOCK)
+            return false;
+
+        const winPid = win.get_pid ? win.get_pid() : 0;
+        if (pid > 0 && winPid > 0 && winPid === pid)
+            return true;
+
+        const winClass = win.get_wm_class ? (win.get_wm_class() || '') : '';
+        return wmClass !== '' && winClass === wmClass;
+    }
+
+    _notifyOpened(item) {
+        if (!this._client || item.__client !== this._client)
+            return;
+        const timestamp = global.get_current_time();
+        this._client.sendEvent(item.id, 'opened', new GLib.Variant('i', 0), timestamp);
+        this._client.aboutToShow(item.id);
+    }
+
+    _notifyClosed(item) {
+        if (!this._client || item.__client !== this._client)
+            return;
+        this._client.sendEvent(item.id, 'closed', new GLib.Variant('i', 0),
+            global.get_current_time());
+    }
+
+    // ---------------------------------------------------------------------
+    // Application menu actions
+    // ---------------------------------------------------------------------
+
+    _closeFocusedWindow() {
+        if (this._window)
+            this._window.delete(global.get_current_time());
+    }
+
+    /**
+     * _canMinimizeApplication:
+     * Whether there is an application whose windows the Title menu can
+     * minimize.  The desktop is not an application: it has no window to
+     * minimize and none to show again.
+     */
+    _canMinimizeApplication() {
+        return this._window != null && !this._desktopFallback;
+    }
+
+    /**
+     * _appWindows:
+     * Every window of the focused application, the focused one included.
+     *
+     * An application can have more than one window (GIMP's toolboxes, an
+     * application's dialogs), and "Minimize" is about the application, as
+     * macOS means it, not about one window of it.
+     */
+    _appWindows() {
+        const windows = [];
+        const appWindows = this._app && this._app.get_windows
+            ? (this._app.get_windows() || []) : [];
+
+        for (const win of appWindows) {
+            if (win && windows.indexOf(win) === -1)
+                windows.push(win);
+        }
+        if (this._window && windows.indexOf(this._window) === -1)
+            windows.push(this._window);
+
+        return windows;
+    }
+
+    _minimizeApplication() {
+        if (!this._canMinimizeApplication())
+            return;
+
+        for (const win of this._appWindows())
+            this._minimizeWindow(win);
+    }
+
+    /**
+     * _minimizeOtherApplications:
+     * Minimize every window that does not belong to the focused application.
+     * The desktop and the windows of the panel stay where they are.
+     */
+    _minimizeOtherApplications() {
+        if (!this._canMinimizeApplication())
+            return;
+
+        const own = this._appWindows();
+        for (const actor of global.get_window_actors()) {
+            const win = actor.meta_window;
+            if (!win || own.indexOf(win) !== -1 || !isAppWindow(win))
+                continue;
+            this._minimizeWindow(win);
+        }
+    }
+
+    _minimizeWindow(win) {
+        if (!win || win.get_window_type() === Meta.WindowType.DESKTOP)
+            return;
+        if (win.minimized)
+            return;
+        if (win.can_minimize && !win.can_minimize())
+            return;
+
+        try {
+            win.minimize();
+        } catch (e) {
+            // A window that went away while the menu was open.
+        }
+    }
+
+    /**
+     * _showAllWindows:
+     * Bring back every minimized application window.
+     */
+    _showAllWindows() {
+        for (const actor of global.get_window_actors()) {
+            const win = actor.meta_window;
+            if (!win || !win.minimized || !isAppWindow(win))
+                continue;
+
+            try {
+                win.unminimize();
+            } catch (e) {
+                // A window that went away while the menu was open.
+            }
+        }
+    }
+
+    _quitApplication() {
+        // The desktop is not an application; there is nothing to quit.
+        if (this._desktopFallback)
+            return;
+
+        const windows = this._app && this._app.get_windows ? this._app.get_windows() : [];
+        if (windows.length === 0) {
+            this._closeFocusedWindow();
+            return;
+        }
+        const timestamp = global.get_current_time();
+        for (const win of windows)
+            win.delete(timestamp);
+    }
+
+    // ---------------------------------------------------------------------
+    // Teardown
+    // ---------------------------------------------------------------------
+
+    on_applet_removed_from_panel() {
+        this._lookupToken++;
+        this._cancelStartupRetry();
+        if (this._actionWatchId) {
+            GLib.source_remove(this._actionWatchId);
+            this._actionWatchId = 0;
+        }
+        this._clearAppMenu();
+        this._disableGtk4Preload();
+
+        if (this._focusId) {
+            global.display.disconnect(this._focusId);
+            this._focusId = 0;
+        }
+        if (this._editModeId) {
+            global.settings.disconnect(this._editModeId);
+            this._editModeId = 0;
+        }
+
+        if (this._recentAppsSaveId) {
+            GLib.source_remove(this._recentAppsSaveId);
+            this._recentAppsSaveId = 0;
+            this._saveRecentApps();
+        }
+
+        if (this._appMenu) {
+            this._appMenu.destroy();
+            this._appMenu = null;
+        }
+        if (this._systemMenu) {
+            this._systemMenu.destroy();
+            this._systemMenu = null;
+        }
+        if (this._menusManager) {
+            this._menusManager.destroy();
+            this._menusManager = null;
+        }
+        if (this._registrar) {
+            this._registrar.stop();
+            this._registrar = null;
+        }
+        if (this.settings)
+            this.settings.finalize();
+    }
+};
+
+function main(metadata, orientation, panelHeight, instanceId) {
+    return new GlobalMenuApplet(metadata, orientation, panelHeight, instanceId);
+}
