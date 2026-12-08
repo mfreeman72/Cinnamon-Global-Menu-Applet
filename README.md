@@ -4,7 +4,7 @@ A panel applet that shows the menu bar of the focused window in the Cinnamon pan
 
 Requirements
 
-- Cinnamon 5.x/6.x (not yet tested on Mint 27’s Cinnamon 6.8) on an **X11** session (Wayland is not supported: window ids and focus tracking come from X11).
+- Cinnamon 5.x/6.x on an **X11** session (Wayland is not supported: window ids and focus tracking come from X11).
 - `appmenu-gtk3-module` (`sudo apt-get install appmenu-gtk3-module`) so that GTK applications export their in-window menu bar.
 - `gcc` and `libgtk-3-dev` to build the small GTK module that exposes header bar menus (`sudo apt-get install gcc libgtk-3-dev`). Without them the header bar menu is unavailable to the global menu.
 
