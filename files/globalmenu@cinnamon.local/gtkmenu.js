@@ -118,6 +118,10 @@ var GtkMenuClient = class GtkMenuClient {
         this._models = new Map();   // "sub:menu" -> array of item attribute dictionaries
         this._entries = new Map();  // generated item id -> action name
         this._actionInfo = new Map();  // "path name" -> { signature } of an action
+        this._actionNames = new Set();  // "path name" of every action a group holds
+        this._actionGroups = new Set();   // paths whose actions were read
+        this._actionsRequested = new Set();  // paths asked about, once
+        this._actionsLoaded = false;   // whether those groups answered
         this._nextId = 1;
         this._root = { children: [] };
 
@@ -217,6 +221,92 @@ var GtkMenuClient = class GtkMenuClient {
 
                 callback(this._actionInfo.get(key) || { signature: '' });
             });
+    }
+
+    /**
+     * _runsAction:
+     * Whether an entry that names @action can run anything.
+     *
+     * GTK draws an entry whose action the application does not have as an
+     * insensitive heading: GNOME Calculator labels its "Number format" group
+     * with the action name "false", which no action group holds, and its own
+     * menu shows it greyed out.  The panel can only tell such a heading from a
+     * command by asking the application's action groups what they contain, so
+     * it does that for the tree it just built (see _loadActions) and draws the
+     * entry the way the application does instead of as a row that fails when
+     * it is clicked.  An entry with no action at all is a heading as well.
+     */
+    _runsAction(action) {
+        if (!action)
+            return false;
+
+        // Until the groups have answered, an entry is assumed to work: a menu
+        // must not lose its rows while that answer is on its way.
+        if (!this._actionsLoaded)
+            return true;
+
+        const target = this._actionTarget(action);
+        if (!this._actionGroups.has(target.path))
+            return true;   // the group did not answer, so nothing is known
+
+        // appmenu-gtk3-module answers to the plain name of an action whose
+        // item says "unity.<name>"; older exports keep the prefix, and both are
+        // the same action.
+        return this._actionNames.has(`${target.path} ${target.name}`)
+            || this._actionNames.has(`${target.path} unity.${target.name}`);
+    }
+
+    /**
+     * _loadActions:
+     * Read the actions of every action group the tree's entries name, once.
+     *
+     * Only a group that answers is taken as complete; an application that
+     * exports no actions leaves its entries clickable as they were, rather
+     * than greying all of them.
+     */
+    _loadActions() {
+        const paths = [];
+        for (const entry of this._entries.values()) {
+            const target = this._actionTarget(entry.action);
+            if (!this._actionsRequested.has(target.path) && paths.indexOf(target.path) === -1)
+                paths.push(target.path);
+        }
+
+        if (paths.length === 0) {
+            this._actionsLoaded = true;
+            return;
+        }
+
+        let pending = paths.length;
+        for (const path of paths) {
+            this._actionsRequested.add(path);
+
+            Gio.DBus.session.call(
+                this._busName, path, ACTIONS_IFACE, 'DescribeAll', null,
+                new GLib.VariantType('(a{s(bgav)})'), Gio.DBusCallFlags.NONE, 500, null,
+                (conn, res) => {
+                    let actions = null;
+                    try {
+                        [actions] = conn.call_finish(res).deep_unpack();
+                    } catch (e) {
+                        actions = null;
+                    }
+
+                    if (actions) {
+                        this._actionGroups.add(path);
+                        for (const name in actions)
+                            this._actionNames.add(`${path} ${name}`);
+                    }
+
+                    if (this._destroyed || --pending > 0)
+                        return;
+
+                    this._actionsLoaded = true;
+                    // The entries that name an action their group does not have
+                    // are headings: they are drawn again now that it is known.
+                    this._rebuild();
+                });
+        }
     }
 
     destroy() {
@@ -396,6 +486,7 @@ var GtkMenuClient = class GtkMenuClient {
         this._entries.clear();
         this._nextId = 1;
         this._root = { children: this._buildChildren(0, 0, 0, new Set()) };
+        this._loadActions();
 
         if (this._onChange)
             this._onChange();
@@ -448,7 +539,8 @@ var GtkMenuClient = class GtkMenuClient {
                 id: this._register(attributes, raw),
                 label: displayLabel(attributes.label),
                 visible: true,
-                enabled: attributes.enabled !== false,
+                enabled: attributes.enabled !== false
+                    && this._runsAction(attributes.action),
                 childrenDisplay: 'none',
                 children: [],
                 accel: attributes.accel || '',
