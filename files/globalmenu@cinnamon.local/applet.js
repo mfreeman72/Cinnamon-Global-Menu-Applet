@@ -98,7 +98,10 @@ const HELP_LABELS = new RegExp('^(' + [
 // The entries a Help menu links to: the application's community, its forums and
 // its donation page.  These are matched as words anywhere in the label, because
 // applications name them after themselves ("Lutris forums", "Join our
-// Discord", "Make a donation") rather than using one fixed wording.
+// Discord", "Make a donation") rather than using one fixed wording.  Only a
+// hamburger menu is searched for them: a menu bar's History menu lists the pages
+// the user has visited, so "Facebook" there is a place they went and not a link
+// the application offers.
 const HELP_LINK_WORDS = new RegExp('\\b(' + [
     'forums?',
     'donat(e|es|ed|ing|ion|ions)',
@@ -501,13 +504,17 @@ function isHelpItem(item) {
  * the list of keyboard shortcuts, the program's documentation and the other
  * entries a Help menu holds, which header bar applications keep in their
  * hamburger menu.  macOS keeps them in Help.
+ *
+ * @links also matches the community links of HELP_LINK_WORDS.  Only a
+ * hamburger menu is searched for those: its rows are the application's own
+ * commands, while a menu bar's History menu holds whatever the user visited.
  */
-function isHelpContentItem(item) {
+function isHelpContentItem(item, links) {
     if (!isLeafItem(item) || isAboutItem(item) || isPreferenceItem(item))
         return false;
 
     const label = cleanLabel(item.label || '').replace(/\s*(…|\.\.\.)\s*$/, '').trim();
-    return HELP_LABELS.test(label) || HELP_LINK_WORDS.test(label);
+    return HELP_LABELS.test(label) || (!!links && HELP_LINK_WORDS.test(label));
 }
 
 /**
@@ -3746,8 +3753,10 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
                 }
 
                 // Help goes to a Help menu, built here unless the application
-                // has one already (then _syncHelpMenu fills that one).
-                if (isHelpContentItem(entry) || isHelpItem(entry)) {
+                // has one already (then _syncHelpMenu fills that one).  These
+                // rows are a hamburger menu's own commands, so their community
+                // links are matched too.
+                if (isHelpContentItem(entry, true) || isHelpItem(entry)) {
                     groups.get('Help').push(entry);
                     moved = true;
                     continue;
@@ -3812,37 +3821,30 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
 
     /**
      * _syncHelpMenu:
-     * Give the application a Help menu when it has none, and put the entries
-     * that belong there in it: the keyboard shortcuts and the documentation.
+     * Give a hamburger menu the Help menu a menu bar would have.
      *
-     * A header bar menu (which the panel shows as Options) and some menu bars
-     * keep "Help" as an entry of another menu.  macOS keeps a Help menu of its
-     * own at the right end of the menu bar, so the entry is lifted out into one
-     * and skipped where it was.  The hamburger menu's "Keyboard shortcuts" and
-     * "Documentation" entries belong in Help too, whether the menu exists
-     * already or is built around it.
+     * A hamburger menu puts every command in one place and carries no Help
+     * menu of its own, so the entry that opens Help, the keyboard shortcuts,
+     * the documentation and the application's community links are gathered
+     * into one.  A menu bar already carries its own Help menu, and that menu is
+     * left as the application wrote it: its rows are the application's, and
+     * nothing is added to them.
      */
     _syncHelpMenu(items) {
-        // A Help menu of the application's own is where those entries go as
-        // well; one is only built when the application has neither.
+        if (!this._menuIsOptions)
+            return items;
+
+        // An application that attaches a Help menu of its own to the hamburger
+        // menu keeps it as written.
         const existing = items.find(item => item.type !== 'separator'
             && /^help$/i.test(cleanLabel(item.label || '')));
+        if (existing)
+            return items;
 
         const moved = [];       // the entry that opens Help
-        const helpEntries = []; // "Keyboard shortcuts" and "Documentation"
+        const helpEntries = []; // "Keyboard shortcuts", "Documentation", links
 
-        let kept = items.map(item => existing && item === existing
-            ? item
-            : this._splitHelpItems(item, moved, helpEntries));
-
-        if (existing) {
-            if (helpEntries.length === 0)
-                return items;
-
-            kept = kept.map(item => item === existing
-                ? this._appendHelpEntries(item, helpEntries) : item);
-            return kept;
-        }
+        const kept = items.map(item => this._splitHelpItems(item, moved, helpEntries));
 
         if (moved.length === 0 && helpEntries.length === 0)
             return items;
@@ -3881,7 +3883,10 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
                 changed = true;
                 continue;
             }
-            if (isHelpContentItem(child)) {
+            // These rows are a hamburger menu's own commands, so their
+            // community links belong in Help too (a menu bar's menus are never
+            // taken apart - see _syncHelpMenu).
+            if (isHelpContentItem(child, true)) {
                 helpEntries.push(child);
                 changed = true;
                 continue;
@@ -3897,36 +3902,6 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
             return item;
 
         return copyMenuItem(item, this._trimSeparators(children));
-    }
-
-    /**
-     * _appendHelpEntries:
-     * A copy of a Help menu with @entries at its end, under a separator.
-     *
-     * An entry the menu already has is not added twice: applications that
-     * publish "Keyboard shortcuts" or "Documentation" in the hamburger menu
-     * and in Help would otherwise show it once more.
-     */
-    _appendHelpEntries(helpMenu, entries) {
-        const children = (helpMenu.children || []).slice();
-        const labels = new Set(children.map(child => cleanLabel(child.label || '')));
-        const added = entries.filter(entry => !labels.has(cleanLabel(entry.label || '')));
-
-        if (added.length === 0)
-            return helpMenu;
-
-        if (children.length > 0 && children[children.length - 1].type !== 'separator') {
-            children.push({
-                type: 'separator',
-                id: 0,
-                visible: true,
-                enabled: false,
-                children: [],
-            });
-        }
-        children.push(...added);
-
-        return copyMenuItem(helpMenu, children);
     }
 
     /**
