@@ -76,3 +76,7 @@ Some programs cannot appear in the panel at all, and keep their menus where they
 - **Programs with their own toolkit**
 - **GTK2 programs**
 - **Programs run as administrator**
+
+### Other limitations
+
+Some libadwaita programs put graphical button layouts in their menu buttons instead of just text (the new terminal used in Linux Mint 27 is one of these). I have not been able to translate that type of layout into something that can fit nicely in a global menu. In this applet's current state, the text from the menu will show up, but the buttons will not. I recommend placing the name of any program that has this type of button layout in its menu into the Ignored Applications list in the settings.
