@@ -292,7 +292,11 @@ var GtkMenuClient = class GtkMenuClient {
                         actions = null;
                     }
 
-                    if (actions) {
+                    // A group that answers with nothing has not said which
+                    // actions it holds.  LibreOffice exports its menu before
+                    // its actions exist, and taking that empty answer as the
+                    // whole truth would grey every row as a heading.
+                    if (actions && Object.keys(actions).length > 0) {
                         this._actionGroups.add(path);
                         for (const name in actions)
                             this._actionNames.add(`${path} ${name}`);
@@ -376,6 +380,15 @@ var GtkMenuClient = class GtkMenuClient {
         this._models.clear();
         this._requested.clear();
         this._subscriptions = [];
+
+        // A new model can name new actions: LibreOffice makes a fresh action
+        // group each time it builds a menu, so names read for the old model
+        // would no longer match and every row would look like a heading.
+        this._actionsLoaded = false;
+        this._actionsRequested.clear();
+        this._actionNames.clear();
+        this._actionGroups.clear();
+
         this._request([0]);
     }
 
