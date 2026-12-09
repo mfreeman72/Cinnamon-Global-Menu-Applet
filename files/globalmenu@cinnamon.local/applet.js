@@ -426,23 +426,11 @@ function isAboutItem(item) {
  * "Close" is not one of them.  It closes a window or a document, which is not
  * the same thing: LibreOffice's File → Close closes the document and goes back
  * to the Start Center, while its Quit ends the whole program.  A Close entry
- * stays where the application put it unless the application has no Quit or Exit
- * at all (see _liftsQuitItem).
+ * always stays where the application put it (see _liftsQuitItem).
  */
 function isQuitItem(item) {
     return isLeafItem(item)
         && /\b(quit|exit)\b/i.test(cleanLabel(item.label || ''));
-}
-
-/**
- * isCloseItem:
- * An entry that closes the window or the document, which is not the same thing
- * as quitting the application: LibreOffice's File → Close returns to the Start
- * Center, while its Quit ends LibreOffice.
- */
-function isCloseItem(item) {
-    return isLeafItem(item)
-        && /\bclose\b/i.test(cleanLabel(item.label || ''));
 }
 
 /**
@@ -868,7 +856,6 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         this._appNameText = '';
         this._appMenuHasQuit = false;
         this._quitAccel = '';         // keybinding of the entry the panel's Quit replaces
-        this._appQuitsThroughClose = false; // no Quit/Exit: its Close stands in for one
         this._resubscribed = false;   // menu model came back empty once
         this._menuOwnerWindow = null; // window the panel's menus come from
         this._menuOwnerAppName = '';  // and the application it belongs to
@@ -1079,15 +1066,69 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
      * _liftsQuitItem:
      * Whether @item is left out of its menu for the Title menu's Quit.
      *
-     * Quit and Exit always are.  A Close is too when the application has no
-     * Quit or Exit of its own (see _syncQuitItem), because then closing its
-     * windows is how it quits.  Otherwise the Close stays where the
-     * application put it, since closing a document is not quitting the
-     * program: LibreOffice keeps File → Close next to the Title menu's Quit.
+     * Quit and Exit are.  A Close entry never is: closing a window or a
+     * document is not quitting the program, so the Close stays where the
+     * application put it, next to the Title menu's Quit.  That holds for an
+     * application with no Quit of its own as well, so Nemo keeps its Close and
+     * Close all windows rows and the Title menu adds a Quit beside them.
      */
     _liftsQuitItem(item) {
-        return isQuitItem(item)
-            || (this._appQuitsThroughClose && isCloseItem(item));
+        return isQuitItem(item);
+    }
+
+    /**
+     * _leavesQuitRowOut:
+     * Whether @item is left out of its menu here.
+     *
+     * A Quit or Exit row is moved to the Title menu, which holds it while the
+     * panel shows an application.  The file manager is left out of that: it
+     * draws the desktop, which has to stay, so its Quit row is dropped instead
+     * of moved.
+     */
+    _leavesQuitRowOut(item) {
+        return this._liftsQuitItem(item)
+            && (this._appMenuHasQuit || this._isFileManager());
+    }
+
+    /**
+     * _isFileManager:
+     * Whether the panel is showing the system's file manager.
+     *
+     * The file manager draws the desktop, and the desktop has to stay, so the
+     * panel never offers to quit it; its own Close entries close its windows.
+     * The program is the one the system opens folders with, and the desktop
+     * window names it, so no file manager is named here.
+     */
+    _isFileManager() {
+        // The desktop is drawn by the file manager.
+        if (this._desktopFallback)
+            return true;
+
+        // The file manager is the program the system opens folders with.
+        const id = this._fileManagerId();
+        const info = this._app && this._app.get_app_info ? this._app.get_app_info() : null;
+        const appId = info && info.get_id ? (info.get_id() || '') : '';
+        if (id && appId && id.toLowerCase() === appId.toLowerCase())
+            return true;
+
+        // A window the tracker cannot name still belongs to the program that
+        // draws the desktop: the window classes match.
+        const desktop = this._desktopClassWindows();
+        const windows = this._appWindows();
+        return desktop.some(win => windows.indexOf(win) !== -1);
+    }
+
+    /**
+     * _fileManagerId:
+     * The desktop file id of the program the system opens folders with.
+     */
+    _fileManagerId() {
+        try {
+            const info = Gio.AppInfo.get_default_for_type('inode/directory', false);
+            return info && info.get_id ? (info.get_id() || '') : '';
+        } catch (e) {
+            return '';
+        }
     }
 
     /**
@@ -1169,7 +1210,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         // no application to quit, so that entry is left out.  Without a Title
         // menu to hold it, the entry stays in the menu the application put it
         // in (File, usually).
-        this._appMenuHasQuit = this._window != null && !this._desktopFallback
+        this._appMenuHasQuit = this._window != null && !this._isFileManager()
             && this._appMenuShown() && !this._titleHost;
         this._appMenuEmpty = true;
 
@@ -1221,14 +1262,13 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
                 item.accel);
         }
 
-        // Window controls come next, under the settings, as in macOS.
-        if (this._canMinimizeApplication()) {
-            groupStart();
-            addEntry(this._appNameText ? `Minimize ${this._appNameText}` : 'Minimize',
-                () => this._minimizeApplication());
-            addEntry('Minimize Others', () => this._minimizeOtherApplications());
-            addEntry('Show All', () => this._showAllWindows());
-        }
+        // Window controls come next, under the settings, as in macOS.  The
+        // three rows are always there, greyed out when they have nothing to
+        // act on, so the menu keeps its shape on the desktop as well.
+        groupStart();
+        add(this._minimizeAppEntry(false));
+        add(this._minimizeOthersEntry(false));
+        add(this._showAllEntry(false));
 
         if (this._appMenuHasQuit) {
             groupStart();
@@ -1268,8 +1308,10 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
             this._appMenu.addMenuItem(item);
             any = true;
         };
-        const addEntry = (label, activate) => {
-            this._appMenu.addMenuItem(this._createAppEntry(label, activate, iconColumn));
+        const addEntry = (label, activate, sensitive) => {
+            const item = this._createAppEntry(label, activate, iconColumn);
+            item.setSensitive(sensitive !== false);
+            this._appMenu.addMenuItem(item);
             any = true;
         };
         const groupStart = () => {
@@ -1280,13 +1322,16 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         for (const child of rows)
             addRow(child);
 
-        if (this._canMinimizeApplication()) {
-            groupStart();
-            addEntry(this._appNameText ? `Minimize ${this._appNameText}` : 'Minimize',
-                () => this._minimizeApplication());
-            addEntry('Minimize Others', () => this._minimizeOtherApplications());
-            addEntry('Show All', () => this._showAllWindows());
-        }
+        // As in a Title menu the panel builds, the three window controls are
+        // there on the desktop too, greyed out when they have nothing to act
+        // on.
+        groupStart();
+        addEntry(this._minimizeAppLabel(), () => this._minimizeApplication(),
+            this._hasMinimizableAppWindows());
+        addEntry('Minimize Others', () => this._minimizeOtherApplications(),
+            this._hasOtherWindows());
+        this._appMenu.addMenuItem(this._showAllEntry(iconColumn));
+        any = true;
 
         if (quitRows.length) {
             groupStart();
@@ -1381,6 +1426,12 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
             this._appMenu.close();
             return;
         }
+
+        // Windows open and close while the applet runs, and at the moment focus
+        // leaves the last one it may still be in the window list: build the
+        // menu again, so the Show All row is greyed or not by what is open when
+        // the menu is opened.
+        this._buildAppMenu();
         if (this._appMenuEmpty)
             return;
         this._closeAllMenus();
@@ -3153,7 +3204,6 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         this._preferenceItems = [];
         this._preferenceLabels = '';
         this._quitAccel = '';
-        this._appQuitsThroughClose = false;
         this._titleHost = null;
         this._titleHostSignature = '';
         this._menuSignature = '';
@@ -3565,7 +3615,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
             // menu they were in, but only at the top level: the same label
             // inside a submenu means something else (see _collectMenuItems).
             if (!nested && (child.__about || child.__settings
-                    || (this._appMenuHasQuit && this._liftsQuitItem(child))))
+                    || this._leavesQuitRowOut(child)))
                 continue;
 
             if (isBlankItem(child))
@@ -3671,9 +3721,9 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
      * menu is used: an application that exports a title menu keeps its own
      * Quit there, with its keybinding, and leaves the panel's out of it.
      *
-     * A Close entry is only taken out of its menu when the application has no
-     * Quit or Exit of its own (see _liftsQuitItem), and then its shortcut moves
-     * to the panel's Quit like the one of any other entry it replaces.
+     * A Close entry always stays in its menu, so its shortcut stays with it and
+     * is never put on the panel's Quit: an application with no Quit of its own
+     * gets a Quit row without a shortcut.
      */
     _syncQuitItem(items) {
         if (this._titleHost)
@@ -3682,23 +3732,12 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         const found = [];
         this._collectMenuItems(items, isQuitItem, found);
 
-        // An application with no Quit or Exit of its own quits by closing its
-        // windows, so there its Close entry stands in for Quit: that is the row
-        // the panel's Quit replaces, and the shortcut that comes with it.  An
-        // application that has a Quit of its own keeps its Close where it put
-        // it (see _liftsQuitItem).
-        const throughClose = found.length === 0;
-        const closes = [];
-        if (throughClose)
-            this._collectMenuItems(items, isCloseItem, closes);
-
-        const quit = found[found.length - 1] || closes[closes.length - 1];
+        const quit = found[found.length - 1];
         const accel = quit && quit.accel ? quit.accel : '';
 
-        if (accel === this._quitAccel && throughClose === this._appQuitsThroughClose)
+        if (accel === this._quitAccel)
             return;
 
-        this._appQuitsThroughClose = throughClose;
         this._quitAccel = accel;
         this._buildAppMenu();
     }
@@ -4091,7 +4130,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
             // over) are left out of their menu, but only at the top level:
             // inside a submenu the same label means something else.
             if (!nested && (child.__about || child.__settings
-                    || (this._appMenuHasQuit && this._liftsQuitItem(child))))
+                    || this._leavesQuitRowOut(child)))
                 continue;
 
             // An entry with no text and no picture shows nothing; applications
@@ -4462,16 +4501,6 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
     }
 
     /**
-     * _canMinimizeApplication:
-     * Whether there is an application whose windows the Title menu can
-     * minimize.  The desktop is not an application: it has no window to
-     * minimize and none to show again.
-     */
-    _canMinimizeApplication() {
-        return this._window != null && !this._desktopFallback;
-    }
-
-    /**
      * _appWindows:
      * Every window of the focused application, the focused one included.
      *
@@ -4480,6 +4509,11 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
      * macOS means it, not about one window of it.
      */
     _appWindows() {
+        // On the desktop the tracker reports no application for the desktop
+        // window, so its application's windows are found by window class.
+        if (this._desktopFallback)
+            return this._desktopClassWindows();
+
         const windows = [];
         const appWindows = this._app && this._app.get_windows
             ? (this._app.get_windows() || []) : [];
@@ -4494,10 +4528,61 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         return windows;
     }
 
-    _minimizeApplication() {
-        if (!this._canMinimizeApplication())
-            return;
+    /**
+     * _desktopClassWindows:
+     * The windows of the application that draws the desktop.
+     *
+     * The window tracker does not report the desktop window as an application
+     * window, so the application is found by window class instead, without the
+     * "-desktop" part: Nemo draws its desktop as "Nemo-desktop" and its file
+     * windows as "nemo".
+     */
+    _desktopClassWindows() {
+        const windows = [];
+        const wmClass = this._window && this._window.get_wm_class
+            ? (this._window.get_wm_class() || '') : '';
+        const stem = wmClass.replace(/-desktop$/i, '').toLowerCase();
+        if (!stem)
+            return windows;
 
+        for (const actor of global.get_window_actors()) {
+            const win = actor.meta_window;
+            if (!win || win.skip_taskbar || !isAppWindow(win))
+                continue;
+            const cls = win.get_wm_class ? (win.get_wm_class() || '') : '';
+            if (cls.toLowerCase() === stem)
+                windows.push(win);
+        }
+
+        return windows;
+    }
+
+    /**
+     * _hasMinimizableAppWindows:
+     * Whether the application has a window that Minimize can hide.
+     */
+    _hasMinimizableAppWindows() {
+        return this._appWindows().some(win => this._canMinimizeWindow(win));
+    }
+
+    /**
+     * _hasOtherWindows:
+     * Whether Minimize Others has a window to hide.
+     */
+    _hasOtherWindows() {
+        const own = this._appWindows();
+        for (const actor of global.get_window_actors()) {
+            const win = actor.meta_window;
+            if (!win || win.skip_taskbar || own.indexOf(win) !== -1
+                    || !isAppWindow(win) || !this._canMinimizeWindow(win))
+                continue;
+            return true;
+        }
+
+        return false;
+    }
+
+    _minimizeApplication() {
         for (const win of this._appWindows())
             this._minimizeWindow(win);
     }
@@ -4508,24 +4593,33 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
      * The desktop and the windows of the panel stay where they are.
      */
     _minimizeOtherApplications() {
-        if (!this._canMinimizeApplication())
-            return;
-
         const own = this._appWindows();
         for (const actor of global.get_window_actors()) {
             const win = actor.meta_window;
-            if (!win || own.indexOf(win) !== -1 || !isAppWindow(win))
+            if (!win || win.skip_taskbar || own.indexOf(win) !== -1
+                    || !isAppWindow(win))
                 continue;
             this._minimizeWindow(win);
         }
     }
 
-    _minimizeWindow(win) {
+    /**
+     * _canMinimizeWindow:
+     * Whether Minimize can hide @win.
+     */
+    _canMinimizeWindow(win) {
         if (!win || win.get_window_type() === Meta.WindowType.DESKTOP)
-            return;
+            return false;
         if (win.minimized)
-            return;
+            return false;
         if (win.can_minimize && !win.can_minimize())
+            return false;
+
+        return true;
+    }
+
+    _minimizeWindow(win) {
+        if (!this._canMinimizeWindow(win))
             return;
 
         try {
@@ -4533,6 +4627,65 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         } catch (e) {
             // A window that went away while the menu was open.
         }
+    }
+
+    /**
+     * _minimizeAppEntry:
+     * The Minimize row of the Title menu.
+     */
+    _minimizeAppEntry(iconColumn) {
+        const item = this._createAppEntry(this._minimizeAppLabel(),
+            () => this._minimizeApplication(), iconColumn);
+        item.setSensitive(this._hasMinimizableAppWindows());
+        return item;
+    }
+
+    _minimizeAppLabel() {
+        return this._appNameText ? `Minimize ${this._appNameText}` : 'Minimize';
+    }
+
+    /**
+     * _minimizeOthersEntry:
+     * The Minimize Others row of the Title menu.
+     */
+    _minimizeOthersEntry(iconColumn) {
+        const item = this._createAppEntry('Minimize Others',
+            () => this._minimizeOtherApplications(), iconColumn);
+        item.setSensitive(this._hasOtherWindows());
+        return item;
+    }
+
+    /**
+     * _showAllEntry:
+     * The Show All row of the Title menu.
+     *
+     * It is in the menu every time the menu is built, the desktop menu
+     * included.  With no window open at all there is nothing to bring back, so
+     * the row is greyed out then.
+     */
+    _showAllEntry(iconColumn) {
+        const item = this._createAppEntry('Show All', () => this._showAllWindows(),
+            iconColumn);
+        item.setSensitive(this._hasAppWindows());
+        return item;
+    }
+
+    /**
+     * _hasAppWindows:
+     * Whether any application window is open, minimized windows included.
+     *
+     * A window that stays out of the window list is not one the user has open:
+     * the desktop, Cinnamon's own windows and docks (Plank) are such windows,
+     * and so are the hidden helper windows a program keeps for itself.
+     */
+    _hasAppWindows() {
+        for (const actor of global.get_window_actors()) {
+            const win = actor.meta_window;
+            if (win && !win.skip_taskbar && isAppWindow(win))
+                return true;
+        }
+
+        return false;
     }
 
     /**
