@@ -1098,6 +1098,9 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
      * panel never offers to quit it; its own Close entries close its windows.
      * The program is the one the system opens folders with, and the desktop
      * window names it, so no file manager is named here.
+     *
+     * Only the file manager's own program matches: no other program is
+     * mistaken for it, or every program would lose its Quit.
      */
     _isFileManager() {
         // The desktop is drawn by the file manager.
@@ -1112,10 +1115,29 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
             return true;
 
         // A window the tracker cannot name still belongs to the program that
-        // draws the desktop: the window classes match.
-        const desktop = this._desktopClassWindows();
-        const windows = this._appWindows();
-        return desktop.some(win => windows.indexOf(win) !== -1);
+        // draws the desktop: its window class is the desktop window's class
+        // without the "-desktop" part ("nemo" for "Nemo-desktop").
+        const stem = this._desktopClassStem();
+        if (!stem)
+            return false;
+
+        return this._appWindows().some(win => (win.get_wm_class
+            ? (win.get_wm_class() || '') : '').toLowerCase() === stem);
+    }
+
+    /**
+     * _desktopClassStem:
+     * The window class of the program that draws the desktop, without the
+     * "-desktop" part.
+     *
+     * The desktop window carries it, not the focused window: every program's
+     * own window has the class of its program, so the focused window's class
+     * would make every program look like the file manager.
+     */
+    _desktopClassStem() {
+        const win = this._desktopWindow();
+        const wmClass = win && win.get_wm_class ? (win.get_wm_class() || '') : '';
+        return wmClass.replace(/-desktop$/i, '').toLowerCase();
     }
 
     /**
