@@ -1130,6 +1130,58 @@ static guint model_signature(WindowOptions *options, GMenuModel *model)
 }
 
 /*
+ * menu_label_name:
+ * The name a button's own label gives its menu.
+ *
+ * Applications label a menu button "Menu" alone when the label says nothing
+ * about what the button holds; such a menu is the application's own, so it
+ * joins the Options menu.  A label that carries the word next to others names
+ * the menu with the other words: "Main Menu" becomes "Main".  NULL means the
+ * label does not carry the word at all.
+ */
+static char *menu_label_name(const char *label)
+{
+    char **words, *name;
+    GString *kept;
+    guint total = 0, kept_words = 0, i;
+
+    name = g_strstrip(g_strdup(skip_underscores(label)));
+    words = g_strsplit_set(name, " \t", -1);
+    kept = g_string_new(NULL);
+
+    for (i = 0; words[i] != NULL; i++) {
+        if (words[i][0] == '\0')
+            continue;
+
+        total++;
+        if (g_ascii_strcasecmp(words[i], "Menu") == 0)
+            continue;
+
+        if (kept_words > 0)
+            g_string_append_c(kept, ' ');
+        g_string_append(kept, words[i]);
+        kept_words++;
+    }
+
+    g_strfreev(words);
+    g_free(name);
+
+    if (kept_words == total) {
+        g_string_free(kept, TRUE);
+        return NULL;
+    }
+
+    if (kept_words == 0) {
+        g_string_free(kept, TRUE);
+        return g_strdup("Options");
+    }
+
+    name = g_strdup(kept->str);
+    g_string_free(kept, TRUE);
+    return name;
+}
+
+/*
  * menu_name:
  * The name of the panel entry for @button's menu.
  *
@@ -1142,19 +1194,29 @@ static guint model_signature(WindowOptions *options, GMenuModel *model)
 static char *menu_name(gpointer button, GMenuModel *model)
 {
     char *icon = NULL, *label = NULL, *tooltip = NULL;
-    char *name;
+    char *name, *named;
     MenuWords words = { 0, 0, 0, 0, 0 };
 
     g_object_get(button, "icon-name", &icon, "label", &label,
                  "tooltip-text", &tooltip, NULL);
 
     if ((icon != NULL && strstr(icon, "open-menu") != NULL) ||
-        (label != NULL && g_ascii_strcasecmp(label, "Main Menu") == 0) ||
-        (tooltip != NULL && g_ascii_strcasecmp(tooltip, "Main Menu") == 0) ||
         model_score(model, 0) >= MIN_SCORE) {
         name = g_strdup("Options");
     } else {
+        const char *text = NULL;
+
         count_model_words(&words, model, 0);
+
+        /* The label names the menu; the tooltip only when there is none. */
+        if (label != NULL && skip_underscores(label)[0] != '\0' &&
+                 g_utf8_strlen(label, -1) <= 24)
+            text = label;
+        else if (tooltip != NULL && skip_underscores(tooltip)[0] != '\0' &&
+                 g_utf8_strlen(tooltip, -1) <= 24)
+            text = tooltip;
+
+        named = text != NULL ? menu_label_name(text) : NULL;
 
         if (words.file >= 2)
             name = g_strdup("File");
@@ -1166,14 +1228,16 @@ static char *menu_name(gpointer button, GMenuModel *model)
             name = g_strdup("Playback");
         else if (words.help >= 1)
             name = g_strdup("Help");
-        else if (label != NULL && skip_underscores(label)[0] != '\0' &&
-                 g_utf8_strlen(label, -1) <= 24)
-            name = g_strdup(skip_underscores(label));
-        else if (tooltip != NULL && skip_underscores(tooltip)[0] != '\0' &&
-                 g_utf8_strlen(tooltip, -1) <= 24)
-            name = g_strdup(skip_underscores(tooltip));
+        else if (named != NULL)
+            name = named;
+        else if (text != NULL)
+            name = g_strdup(skip_underscores(text));
         else
-            name = g_strdup("Menu");
+            /* Nothing names this menu: it is the application's own. */
+            name = g_strdup("Options");
+
+        if (name != named)
+            g_free(named);
     }
 
     g_free(icon);
@@ -1190,9 +1254,16 @@ static void make_names_unique(GPtrArray *menus)
 
     for (i = 0; i < menus->len; i++) {
         MenuEntry *entry = g_ptr_array_index(menus, i);
-        char *base = g_strdup(entry->name);
-        char *name = g_strdup(base);
+        char *base, *name;
         guint suffix = 2;
+
+        /* Every menu named Options is shown as one menu (rebuild_menu), so
+         * those names stay as they are. */
+        if (g_ascii_strcasecmp(entry->name, "Options") == 0)
+            continue;
+
+        base = g_strdup(entry->name);
+        name = g_strdup(base);
 
         while (g_hash_table_contains(used, name)) {
             g_free(name);
@@ -1257,6 +1328,7 @@ static void update_button_visibility(WindowOptions *options)
 static void rebuild_menu(WindowOptions *options)
 {
     GError *error = NULL;
+    GMenu *options_menu = NULL;   /* the one Options menu of the window */
     guint i;
 
     if (options->actions_export_id != 0) {
@@ -1284,9 +1356,25 @@ static void rebuild_menu(WindowOptions *options)
         } else {
             entry->exported = append_items(options, inner, entry->source, 0) > 0;
         }
-        if (entry->exported)
-            g_menu_append_submenu(options->wrapper, entry->name,
-                                  G_MENU_MODEL(inner));
+        if (!entry->exported) {
+            g_object_unref(inner);
+            continue;
+        }
+
+        /* The application's own menu and a button labelled "Menu" both name
+         * their menu Options: the rows of the second one are appended to the
+         * first one instead of standing next to it. */
+        if (g_ascii_strcasecmp(entry->name, "Options") == 0) {
+            if (options_menu != NULL) {
+                g_menu_append_section(options_menu, NULL, G_MENU_MODEL(inner));
+                g_object_unref(inner);
+                continue;
+            }
+            options_menu = inner;   /* kept alive by the wrapper */
+        }
+
+        g_menu_append_submenu(options->wrapper, entry->name,
+                              G_MENU_MODEL(inner));
         g_object_unref(inner);
     }
 
