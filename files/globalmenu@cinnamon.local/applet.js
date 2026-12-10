@@ -536,47 +536,74 @@ function wmClassTokens(wmClass) {
 }
 
 /**
- * ClickOnlyMenuManager:
- * A PopupMenuManager that opens a menu only when its own button is clicked.
+ * MenuClickManager:
+ * A PopupMenuManager that follows the "Menu clicking" setting.
  *
- * The stock manager switches to whichever menu the pointer moves over while a
- * menu is open, which is how a menu bar behaves but not how panel applets do:
- * their menus open on a click and close on the next one.
+ * The stock manager moves the open menu to whichever button the pointer enters,
+ * which a panel applet never does: each applet has its own manager, and the
+ * grab of the open menu keeps the buttons of the other applets out of it, so a
+ * click is what opens the next menu.  This menu bar has one manager for all of
+ * its buttons, so that stock rule would move the menu as the pointer passes
+ * along the bar, and a single click would look like it moved the menu by
+ * itself.  "Mac-like" is the mode that asks for that.  Panel extensions work
+ * on the same events and the same registered menus, so nothing here has to
+ * know about them.
  */
-var ClickOnlyMenuManager = class ClickOnlyMenuManager extends PopupMenu.PopupMenuManager {
-    addMenu(menu, position) {
-        super.addMenu(menu, position);
+var MenuClickManager = class MenuClickManager extends PopupMenu.PopupMenuManager {
+    /**
+     * _onMenuSourceEnter:
+     * The pointer moved onto another button while a menu is open.
+     *
+     * Only "Mac-like" moves the menu there without a click.
+     */
+    _onMenuSourceEnter(menu) {
+        if (!this._owner || typeof this._owner._hoverSwitchesMenus !== 'function'
+                || !this._owner._hoverSwitchesMenus())
+            return false;
 
-        const source = menu.sourceActor;
-        if (!source)
-            return;
-
-        // PopupMenuManager._onMenuSourceEnter is connected to both of these.
-        this._signals.disconnect('enter-event', source);
-        this._signals.disconnect('key-focus-in', source);
+        return super._onMenuSourceEnter(menu);
     }
 
     /**
      * _onEventCapture:
      * A click on another of the applet's buttons while a menu is open.
      *
-     * The stock manager swallows the press that closes the menu, and a menu
-     * blocks the panel's motion and enter events while it is open, so the
-     * button the click landed on ends up with neither a press nor a hover
-     * state.  St.Button only reports a click when it is hovered at release,
-     * which made a panel button answer nothing until the pointer left the
-     * panel and came back.  Close the menu, restore the buttons' hover state,
-     * and let the press through: that button opens its own menu right away.
+     * "Mac-like" closes the menu, gives the pointer back its hover state and
+     * lets the press through, so that button opens its own menu right away.
+     * Panel default leaves every event to the stock manager and to whatever
+     * the panel and its extensions do with it: a press outside the menu closes
+     * it, and no button of ours takes the event.
      */
     _onEventCapture(actor, event) {
-        if (this._isButtonPressOutsideMenu(event)) {
+        const owner = this._owner;
+        const switchOnClick = owner && typeof owner._clickSwitchesMenus === 'function'
+            && owner._clickSwitchesMenus();
+
+        if (switchOnClick && this._isButtonPressOutsideMenu(event)) {
             this._closeMenu();
-            if (this._owner && this._owner._syncButtonHover)
-                this._owner._syncButtonHover();
+            if (owner && owner._syncButtonHover)
+                owner._syncButtonHover();
             return false;
         }
 
         return super._onEventCapture(actor, event);
+    }
+
+    /**
+     * _ungrab:
+     * Give up the grab, and forget a pop that belonged to the menu that closed.
+     *
+     * When a submenu closes, the stock manager keeps a flag that swallows the
+     * next event, so that the click closing the submenu does not reach the
+     * item under it.  If the top level menu closes at the same moment - an
+     * extension closing the menu tree to open another one does that - the flag
+     * would swallow the first event of the next menu instead, and the click
+     * that opened it would be lost.  A grab only starts with no menu open, so
+     * nothing is left to swallow here.
+     */
+    _ungrab() {
+        super._ungrab();
+        this._didPop = false;
     }
 
     _isButtonPressOutsideMenu(event) {
@@ -597,13 +624,8 @@ var ClickOnlyMenuManager = class ClickOnlyMenuManager extends PopupMenu.PopupMen
 
     _isOwnerButton(source) {
         const owner = this._owner;
-        if (!owner)
-            return false;
-
-        const buttons = [owner._systemButton, owner._appButton]
-            .concat(owner._buttons || []);
-        return buttons.some(button => button && !button.is_finalized()
-            && (button === source || button.contains(source)));
+        return !!owner && typeof owner._isMenuButton === 'function'
+            && owner._isMenuButton(source);
     }
 };
 
@@ -896,6 +918,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
             this._writeIgnoredApps();
             this._onFocusChanged();
         });
+        this.settings.bind('menu-click-mode', 'menuClickMode', () => {});
 
         // The GTK modules read the list from a file next to themselves; write
         // the current one now as well, so a stale list never survives a reload.
@@ -948,7 +971,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         }, this._systemIconValue()));
         this._systemButton.set_child(this._systemIcon);
         this._systemButton.set_alignment(St.Align.MIDDLE, St.Align.MIDDLE);
-        this._systemButton.connect('clicked', () => this._toggleSystemMenu());
+        this._openMenuOnPress(this._systemButton, () => this._toggleSystemMenu());
         this.actor.add(this._systemButton, { y_fill: true });
 
         this._appButton = new St.Button({
@@ -960,7 +983,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
             track_hover: true,
             y_align: Clutter.ActorAlign.CENTER,
         });
-        this._appButton.connect('clicked', () => this._toggleAppMenu());
+        this._openMenuOnPress(this._appButton, () => this._toggleAppMenu());
 
         this._appBox = new St.BoxLayout({
             style_class: 'globalmenu-app',
@@ -1003,31 +1026,17 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         // One manager for every menu of the applet: the system menu, the
         // application menu and the window's menus.  A manager takes the applet's
         // modal grab while a menu is open, so two of them would fight over it.
-        this._menusManager = new ClickOnlyMenuManager(this);
+        this._menusManager = new MenuClickManager(this);
 
         this._systemMenu = new GlobalMenuPopup(this._systemButton, this._panelOrientation);
         this._menusManager.addMenu(this._systemMenu);
-        this._systemMenu.connect('open-state-changed', (menu, open) => {
-            if (open) {
-                this._systemButton.add_style_class_name('globalmenu-open');
-            } else {
-                this._systemButton.remove_style_class_name('globalmenu-open');
-                this._syncButtonHover();
-            }
-        });
+        this._trackMenuButton(this._systemButton, this._systemMenu);
 
         // The application name has a small menu of its own, like the application
         // menu on the left of the macOS menu bar.
         this._appMenu = new GlobalMenuPopup(this._appButton, this._panelOrientation);
         this._menusManager.addMenu(this._appMenu);
-        this._appMenu.connect('open-state-changed', (menu, open) => {
-            if (open) {
-                this._appButton.add_style_class_name('globalmenu-open');
-            } else {
-                this._appButton.remove_style_class_name('globalmenu-open');
-                this._syncButtonHover();
-            }
-        });
+        this._trackMenuButton(this._appButton, this._appMenu);
 
         this._buildAppMenu();
         this._syncAppearance();
@@ -1445,7 +1454,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
 
     _toggleAppMenu() {
         if (this._appMenu.isOpen) {
-            this._appMenu.close();
+            this._appMenu.close(true);
             return;
         }
 
@@ -1463,16 +1472,46 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
     _closeOpenMenus() {
         for (const menu of this._menus) {
             if (menu.isOpen)
-                menu.close();
+                menu.close(true);
         }
     }
 
     _closeAllMenus() {
+        // Every menu closes the way the menu bar's buttons close theirs, so the
+        // system menu and the Title menu are not the two that pop shut.
         if (this._appMenu && this._appMenu.isOpen)
-            this._appMenu.close();
+            this._appMenu.close(true);
         if (this._systemMenu && this._systemMenu.isOpen)
-            this._systemMenu.close();
+            this._systemMenu.close(true);
         this._closeOpenMenus();
+    }
+
+    // ---------------------------------------------------------------------
+    // Menu clicking
+    // ---------------------------------------------------------------------
+
+    /**
+     * _clickSwitchesMenus:
+     * Whether the click that closes an open menu also reaches its button.
+     *
+     * The panel keeps that click for the open menu, so it only closes and a
+     * second click opens the next menu.  "Mac-like" gives the click to the
+     * button it landed on instead, so one click moves the menu.
+     */
+    _clickSwitchesMenus() {
+        return this.menuClickMode === 'mac';
+    }
+
+    /**
+     * _hoverSwitchesMenus:
+     * Whether an open menu follows the pointer onto another button.
+     *
+     * Panel applets do not do this, and an extension that changes how panel
+     * menus answer the mouse works on its own events, so only "Mac-like" asks
+     * for it.
+     */
+    _hoverSwitchesMenus() {
+        return this.menuClickMode === 'mac';
     }
 
     // ---------------------------------------------------------------------
@@ -1481,7 +1520,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
 
     _toggleSystemMenu() {
         if (this._systemMenu.isOpen) {
-            this._systemMenu.close();
+            this._systemMenu.close(true);
             return;
         }
 
@@ -2146,7 +2185,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
             this._systemButton.visible = this.showSystemMenu;
 
         if (this._systemMenu && !this.showSystemMenu && this._systemMenu.isOpen)
-            this._systemMenu.close();
+            this._systemMenu.close(true);
 
         this._syncSystemIcon();
 
@@ -2224,19 +2263,91 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
 
     /**
      * _syncButtonHover:
-     * Give the buttons back the hover state a click needs.
+     * Give the pointer back its hover state after a menu lets go of it.
      *
-     * St.Button only reports a click when the pointer is still over it at
-     * release, and while a menu is open its manager blocks the panel's motion
-     * and enter events, so a button the pointer moved onto does not know it is
-     * hovered.  Without this, the buttons ignored clicks until the pointer
-     * left the panel and came back.
+     * St.Button only reports a click when the pointer is over it at press
+     * time, and a menu keeps the panel from following the pointer while it is
+     * open, so the button a click lands on may not know it is hovered.  The
+     * stage can find the pointer again once the grab is gone; asking each
+     * button instead would read a pointer position that the grab left stale,
+     * and would take the hover state away from the button under the pointer.
      */
     _syncButtonHover() {
-        for (const button of [this._systemButton, this._appButton, ...this._buttons]) {
-            if (button && !button.is_finalized())
-                button.sync_hover();
-        }
+        global.sync_pointer();
+    }
+
+    /**
+     * _menuButtons:
+     * Every button that opens a menu of the applet, in panel order.
+     */
+    _menuButtons() {
+        return [this._systemButton, this._appButton, ...this._buttons]
+            .filter(button => button);
+    }
+
+    /**
+     * _isMenuButton:
+     * Whether @actor is one of the applet's buttons, or sits inside one.
+     */
+    _isMenuButton(actor) {
+        if (!actor)
+            return false;
+
+        return this._menuButtons().some(button => !button.is_finalized()
+            && (button === actor || button.contains(actor)));
+    }
+
+    /**
+     * _openMenuOnPress:
+     * Run @action when the first mouse button goes down on @button.
+     *
+     * Every panel applet opens its menu from the press: Cinnamon calls
+     * on_applet_clicked from the button-press event of the applet.  A click
+     * made of a press and a release needs the pointer to be over the button at
+     * the release, and a menu grab or an extension that follows the pointer can
+     * take that state away, which leaves the click doing nothing.  The press is
+     * stopped before St.Button sees it, so its own click does not run @action a
+     * second time.
+     */
+    _openMenuOnPress(button, action) {
+        button.connect('button-press-event', (actor, event) => {
+            // A middle or right click still belongs to the applet and to the
+            // panel: only the left button opens a menu.
+            if (event.get_button() !== Clutter.BUTTON_PRIMARY)
+                return Clutter.EVENT_PROPAGATE;
+
+            action();
+            return Clutter.EVENT_STOP;
+        });
+
+        // The press stops before St.Button sees it, so a mouse click reports no
+        // click of its own.  The keyboard still does: Space or Enter on the
+        // focused button must open the menu as before.
+        button.connect('clicked', () => action());
+    }
+
+    /**
+     * _trackMenuButton:
+     * Keep a button lit while its menu is open.
+     *
+     * The system menu, the Title menu and every menu of the bar are opened from
+     * their own button, so they share this handler instead of each repeating it.
+     * @entry is the menu bar entry the menu belongs to: only those report their
+     * opening and closing to the application.
+     */
+    _trackMenuButton(button, menu, entry) {
+        menu.connect('open-state-changed', (m, open) => {
+            if (open) {
+                button.add_style_class_name('globalmenu-open');
+                if (entry)
+                    this._notifyOpened(entry);
+                return;
+            }
+
+            button.remove_style_class_name('globalmenu-open');
+            if (entry)
+                this._notifyClosed(entry);
+        });
     }
 
     on_orientation_changed(orientation) {
@@ -4056,16 +4167,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         button.set_alignment(St.Align.MIDDLE, St.Align.MIDDLE);
 
         const menu = new GlobalMenuPopup(button, this._panelOrientation);
-        menu.connect('open-state-changed', (m, open) => {
-            if (open) {
-                button.add_style_class_name('globalmenu-open');
-                this._notifyOpened(item);
-            } else {
-                button.remove_style_class_name('globalmenu-open');
-                this._notifyClosed(item);
-                this._syncButtonHover();
-            }
-        });
+        this._trackMenuButton(button, menu, item);
 
         // Built when the menu is first opened (see _queuePopulate): a menu bar
         // of this size takes a second to build in full, and most of its menus
@@ -4074,7 +4176,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         this._menuSignatures[this._menus.length] = this._itemSignature(item);
 
         this._menusManager.addMenu(menu);
-        button.connect('clicked', () => menu.toggle());
+        this._openMenuOnPress(button, () => menu.toggle());
 
         this._menubar.add(button, { y_fill: true });
         this._menus.push(menu);
@@ -4223,15 +4325,8 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
 
         if (item.toggleType === 'checkmark' || item.toggleType === 'radio') {
             this._applyOrnament(menuItem, item);
-        } else if (iconColumn) {
-            const gicon = iconGIcon(item);
-            const iconName = item.iconName || this._entryIconName(item);
-            if (gicon)
-                menuItem.setGIcon(gicon);
-            else if (iconName)
-                menuItem.setIconName(iconName);
-            else if (menuItem._icon)
-                this._useIconSlot(menuItem._icon);
+        } else if (iconColumn && menuItem._icon) {
+            this._applyIcon(menuItem._icon, item);
         }
 
         // A menu with no icons at all starts its text at the left edge instead
@@ -4361,19 +4456,27 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         const slot = new St.Bin({ width: this._menuSlotSize() });
         const icon = new St.Icon({ style_class: 'popup-menu-icon' });
 
+        this._applyIcon(icon, item);
+
+        slot.child = icon;
+        submenuItem.addActor(slot, { span: 0, position: 0 });
+    }
+
+    /**
+     * _applyIcon:
+     * Give an icon actor the icon of a row, or a blank slot when the row has
+     * none but the menu shows a leading column.
+     */
+    _applyIcon(icon, item) {
         const gicon = iconGIcon(item);
         const iconName = item.iconName || this._entryIconName(item);
+
         if (gicon)
             icon.gicon = gicon;
         else if (iconName)
             icon.icon_name = iconName;
-        else {
-            icon.icon_name = 'open-menu-symbolic';
-            icon.opacity = 0;
-        }
-
-        slot.child = icon;
-        submenuItem.addActor(slot, { span: 0, position: 0 });
+        else
+            this._useIconSlot(icon);
     }
 
     /**

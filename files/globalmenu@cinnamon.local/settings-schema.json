@@ -65,6 +65,20 @@
         "dependency": "show-system-menu",
         "tooltip": "Desktop file id or command for the Software Manager entry, such as mintinstall.desktop, gnome-software.desktop or synaptic.  Leave empty to use the installed software manager."
     },
+    "section-clicking": {
+        "type": "section",
+        "description": "Menu clicking"
+    },
+    "menu-click-mode": {
+        "type": "combobox",
+        "default": "panel",
+        "description": "Menu click mode",
+        "tooltip": "Panel default uses the panel's own click rule, as the other applets do: a click on another button only closes the open menu.  Mac-like lets one click move an open menu to another button, and an open menu follows the mouse as it passes over the buttons.",
+        "options": {
+            "Panel default": "panel",
+            "Mac-like": "mac"
+        }
+    },
     "section-ignored": {
         "type": "section",
         "description": "Ignored applications"
