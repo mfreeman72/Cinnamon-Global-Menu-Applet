@@ -4395,6 +4395,14 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         const delegate = ornament && ornament.child ? ornament.child._delegate : null;
         if (delegate && typeof delegate.setToggleState === 'function')
             delegate.setToggleState(item.toggleState);
+
+        // The check box is a button of its own, and a click on it would tick the
+        // box without telling the application.  The row takes the click instead,
+        // and the box then shows the state the application reports.
+        if (ornament && ornament.child) {
+            ornament.child.reactive = false;
+            ornament.child.can_focus = false;
+        }
     }
 
     _activateItem(item) {

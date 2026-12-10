@@ -196,7 +196,7 @@ var GtkMenuClient = class GtkMenuClient {
     _describe(actionTarget, callback) {
         const key = `${actionTarget.path} ${actionTarget.name}`;
         if (this._actionInfo.has(key)) {
-            callback(this._actionInfo.get(key));
+            callback(this._actionInfo.get(key).signature);
             return;
         }
 
@@ -219,7 +219,7 @@ var GtkMenuClient = class GtkMenuClient {
                     }
                 }
 
-                callback(this._actionInfo.get(key) || { signature: '' });
+                callback((this._actionInfo.get(key) || { signature: '' }).signature);
             });
     }
 
