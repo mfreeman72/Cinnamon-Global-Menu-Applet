@@ -84,6 +84,7 @@ are:
 - GTK2 programs.
 - Programs with their own toolkit and programs that opt out of global menus.
 - Programs run as administrator.
+- GTK 3/4 header bars with menu buttons (requires an optional external module that cannot be distributed through the Cinnamon Spices site).
 
 ## Log messages
 
