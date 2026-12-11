@@ -368,7 +368,7 @@ var GtkMenuClient = class GtkMenuClient {
         this._reloadId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 20, () => {
             this._reloadId = 0;
             this._reload();
-            return false;
+            return GLib.SOURCE_REMOVE;
         });
     }
 
@@ -401,7 +401,7 @@ var GtkMenuClient = class GtkMenuClient {
         this._retryId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
             this._retryId = 0;
             this._reload();
-            return false;
+            return GLib.SOURCE_REMOVE;
         });
     }
 

@@ -25,6 +25,15 @@ const Util = imports.misc.util;
 
 const { MenuClient } = require('./dbusmenu');
 const { GtkMenuClient } = require('./gtkmenu');
+
+const UUID = 'cinnamon-global-menu@mfreeman72';
+const Gettext = imports.gettext;
+
+Gettext.bindtextdomain(UUID, GLib.get_home_dir() + '/.local/share/locale');
+
+function _(text) {
+    return Gettext.dgettext(UUID, text);
+}
 const { Registrar } = require('./registrar');
 
 // How long to coalesce menu tree changes before touching the panel.
@@ -64,6 +73,9 @@ const BAR_CACHE_MAX = 20;
 // until the desktop was clicked.
 const STARTUP_RETRY_MS = 1000;
 const STARTUP_RETRIES = 60;
+
+// How long to wait before asking a window for its menus again.
+const RETRY_MS = 400;
 
 // An entry that opens the application's settings.  macOS keeps it in the
 // application menu ("Settings…"), under "About".
@@ -872,6 +884,10 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         this._switchPending = false; // the previous menus are still up
         this._startupId = 0;         // timer looking for the desktop at login
         this._startupAttempts = 0;
+        this._gtkRetryId = 0;        // retry timers: menus that appear late
+        this._menuRetryId = 0;
+        this._optionsRetryId = 0;
+        this._optionsLoadId = 0;
         this._optionsFallback = null;  // used when a menu bar turns out empty
         this._window = null;
         this._app = null;
@@ -892,6 +908,8 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         this._systemMenu = null;       // the system menu at the far left
         this._systemButton = null;
         this._recentApps = [];        // applications used recently
+        this._recentAppsLoaded = false; // the history has been read back
+        this._recentAppsDirty = false;  // recorded before it was read
         this._recentAppsSaveId = 0;
         this._recentManager = null;
         this._privacySettings = null;
@@ -902,7 +920,6 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         this._actionWatchId = 0;     // timer raising a window a menu entry opened
         this._desktopFallback = false; // the desktop's menus stand in for a window
         this._appMenuEmpty = true;
-        this._preloadAdded = false;    // this instance put the GTK4 library in the environment
 
         this.settings = new Settings.AppletSettings(this, metadata.uuid, instanceId);
         this.settings.bind('show-app-name', 'showAppName', () => this._onAppMenuSettingChanged());
@@ -925,7 +942,6 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         this._writeIgnoredApps();
 
         this._loadRecentApps();
-        this._enableGtk4Preload();
 
         this._registrar = new Registrar();
         this._registrar.start();
@@ -1303,7 +1319,8 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
 
         if (this._appMenuHasQuit) {
             groupStart();
-            addEntry(this._appNameText ? `Quit ${this._appNameText}` : 'Quit Application',
+            addEntry(this._appNameText ? _('Quit %s').format(this._appNameText)
+                    : _('Quit Application'),
                 () => this._quitApplication(), this._quitAccel);
         }
 
@@ -1359,7 +1376,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         groupStart();
         addEntry(this._minimizeAppLabel(), () => this._minimizeApplication(),
             this._hasMinimizableAppWindows());
-        addEntry('Minimize Others', () => this._minimizeOtherApplications(),
+        addEntry(_('Minimize Others'), () => this._minimizeOtherApplications(),
             this._hasOtherWindows());
         this._appMenu.addMenuItem(this._showAllEntry(iconColumn));
         any = true;
@@ -1372,7 +1389,8 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
             // The application's title menu has no Quit of its own: the panel's
             // own ends the menu, where the application would keep it.
             groupStart();
-            addEntry(this._appNameText ? `Quit ${this._appNameText}` : 'Quit Application',
+            addEntry(this._appNameText ? _('Quit %s').format(this._appNameText)
+                    : _('Quit Application'),
                 () => this._quitApplication());
         }
 
@@ -1397,7 +1415,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
 
         // The application's own punctuation stays: "About…" becomes "About
         // Hydrogen…", the way the entry opens a dialog either way.
-        return `About ${this._appNameText}${text.slice(word.length)}`;
+        return _('About %s').format(this._appNameText + text.slice(word.length));
     }
 
     /**
@@ -1561,29 +1579,30 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
 
         const systemInformation = this._systemInformationAction();
         if (systemInformation)
-            addEntry('About This Computer', systemInformation);
+            addEntry(_('About This Computer'), systemInformation);
         addSeparator();
 
-        addEntry('System Settings', () => this._launchSystemSettings());
-        addEntry('Software Manager', () => this._launchSoftwareManager());
+        addEntry(_('System Settings'), () => this._launchSystemSettings());
+        addEntry(_('Software Manager'), () => this._launchSoftwareManager());
         addSeparator();
 
         add(this._recentItemsMenu());
-        addEntry('Clear Recent Items', () => this._clearRecentItems());
+        addEntry(_('Clear Recent Items'), () => this._clearRecentItems());
         addSeparator();
 
         const target = this._forceQuitTarget();
-        addEntry(target ? `Force Quit ${target}` : 'Force Quit',
+        addEntry(target ? _('Force Quit %s').format(target) : _('Force Quit'),
             () => this._forceQuitApplication(), !!target);
         addSeparator();
 
-        addEntry('Sleep', () => this._sleep());
-        addEntry('Restart', () => this._sessionQuit('--reboot'));
-        addEntry('Shut Down', () => this._sessionQuit('--power-off'));
+        addEntry(_('Sleep'), () => this._sleep());
+        addEntry(_('Restart'), () => this._sessionQuit('--reboot'));
+        addEntry(_('Shut Down'), () => this._sessionQuit('--power-off'));
         addSeparator();
 
-        addEntry('Lock Screen', () => this._lockScreen());
-        addEntry(`Log Out ${this._userName()}`, () => this._sessionQuit('--logout'));
+        addEntry(_('Lock Screen'), () => this._lockScreen());
+        addEntry(_('Log Out %s').format(this._userName()),
+            () => this._sessionQuit('--logout'));
     }
 
     _forceQuitTarget() {
@@ -1614,7 +1633,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
     }
 
     _recentItemsMenu() {
-        const submenu = new PopupMenu.PopupSubMenuMenuItem('Recent Items');
+        const submenu = new PopupMenu.PopupSubMenuMenuItem(_('Recent Items'));
         this._fillRecentItems(submenu.menu);
         return submenu;
     }
@@ -1679,7 +1698,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         }
 
         if (apps.length) {
-            header('Recent Apps');
+            header(_('Recent Apps'));
             for (const [label, info] of apps)
                 add(label, () => this._launchAppInfo(info));
         }
@@ -1702,19 +1721,19 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
             }
 
             if (documents.length)
-                header('Recent Files');
+                header(_('Recent Files'));
             for (const info of documents)
                 add(this._recentLabel(info), () => this._openUri(info.get_uri()));
 
             if (locations.length) {
-                header('Recent Network Locations');
+                header(_('Recent Network Locations'));
                 for (const info of locations)
                     add(this._recentLabel(info), () => this._openUri(info.get_uri()));
             }
         }
 
         if (added === 0) {
-            const empty = new PopupMenu.PopupMenuItem('No Recent Items');
+            const empty = new PopupMenu.PopupMenuItem(_('No Recent Items'));
             empty.setSensitive(false);
             menu.addMenuItem(empty);
         }
@@ -2105,8 +2124,12 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
     }
 
     _spawnCommandLine(command) {
+        // The command comes from the user's own setting.  It is split here so
+        // that it is started as an argument list, without a shell.
         try {
-            Util.spawnCommandLine(command);
+            const [ok, argv] = GLib.shell_parse_argv(command);
+            if (ok && argv.length)
+                Util.spawn(argv);
         } catch (e) {
             global.logError(`Global Menu: could not run ${command}: ${e.message}`);
         }
@@ -2118,25 +2141,41 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
 
     _recentAppsPath() {
         return GLib.build_filenamev([
-            GLib.get_user_cache_dir(), 'cinnamon-globalmenu', 'recent-apps.json']);
+            GLib.get_user_cache_dir(), 'cinnamon-global-menu@mfreeman72',
+            'recent-apps.json']);
     }
 
     _loadRecentApps() {
         this._recentApps = [];
 
-        try {
-            const [, contents] = GLib.file_get_contents(this._recentAppsPath());
-            const parsed = JSON.parse(ByteArray.toString(contents));
-            if (!Array.isArray(parsed))
-                return;
+        Gio.File.new_for_path(this._recentAppsPath()).load_contents_async(null, (file, res) => {
+            let loaded = [];
+            try {
+                const [, contents] = file.load_contents_finish(res);
+                const parsed = JSON.parse(ByteArray.toString(contents));
+                if (Array.isArray(parsed)) {
+                    loaded = parsed
+                        .filter(recent => recent && typeof recent.id === 'string'
+                            && recent.id.indexOf('window:') !== 0)
+                        .slice(0, RECENT_APPS_MAX);
+                }
+            } catch (e) {
+                // No history yet, or it is unreadable: start a new one.
+            }
 
-            this._recentApps = parsed
-                .filter(recent => recent && typeof recent.id === 'string'
-                    && recent.id.indexOf('window:') !== 0)
+            // An application focused while the history was being read stays
+            // at the front of the list.
+            const known = new Set(this._recentApps.map(recent => recent.id));
+            this._recentApps = this._recentApps
+                .concat(loaded.filter(recent => !known.has(recent.id)))
                 .slice(0, RECENT_APPS_MAX);
-        } catch (e) {
-            // No history yet, or it is unreadable: start a new one.
-        }
+            this._recentAppsLoaded = true;
+
+            if (this._recentAppsDirty) {
+                this._recentAppsDirty = false;
+                this._saveRecentApps();
+            }
+        });
     }
 
     /**
@@ -2171,10 +2210,25 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
     }
 
     _saveRecentApps() {
+        if (!this._recentAppsLoaded) {
+            // The history has not been read back yet: write it when it has.
+            this._recentAppsDirty = true;
+            return;
+        }
+
         try {
             const path = this._recentAppsPath();
             GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o755);
-            GLib.file_set_contents(path, JSON.stringify(this._recentApps));
+            Gio.File.new_for_path(path).replace_contents_async(
+                ByteArray.fromString(JSON.stringify(this._recentApps)), null, false,
+                Gio.FileCreateFlags.REPLACE_DESTINATION, null,
+                (file, res) => {
+                    try {
+                        file.replace_contents_finish(res);
+                    } catch (e) {
+                        // The history is a convenience; the menu works without it.
+                    }
+                });
         } catch (e) {
             // The history is a convenience; the menu works without it.
         }
@@ -2386,86 +2440,6 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         return null;
     }
 
-    /**
-     * _enableGtk4Preload:
-     * Make the GTK4 menu reader reach the applications started from here on.
-     *
-     * install.sh puts the library into ~/.xsessionrc, which the session reads at
-     * login.  The running session started before that file existed, so the
-     * preload is also put into this process's environment: every application
-     * launched from the panel inherits it, and GTK4 menus work without logging
-     * out first.  The session-wide file is what covers everything else.
-     */
-    _enableGtk4Preload() {
-        try {
-            const path = GLib.build_filenamev([
-                GLib.get_user_data_dir(), 'cinnamon-globalmenu', 'libglobalmenu-gtk4.so']);
-            if (!GLib.file_test(path, GLib.FileTest.EXISTS))
-                return;
-
-            const current = GLib.getenv('LD_PRELOAD') || '';
-            if (current.split(':').indexOf(path) === -1) {
-                GLib.setenv('LD_PRELOAD', current ? `${path}:${current}` : path, true);
-                this._preloadAdded = true;
-            }
-
-            // The session may already have the preload in its environment, but
-            // applications the bus daemon starts do not inherit this process's
-            // environment (see _setActivationVariable).
-            this._setActivationVariable(`LD_PRELOAD=${GLib.getenv('LD_PRELOAD') || path}`);
-        } catch (e) {
-            // The session-wide preload still applies to the next login.
-        }
-    }
-
-    /**
-     * _setActivationVariable:
-     * Give an environment variable to applications started by the session bus.
-     *
-     * Applications whose desktop entries are DBusActivatable (Celluloid among
-     * them) are started by the bus daemon, not by the panel, so they do not
-     * inherit this process's environment.  The activation environment is what
-     * reaches them instead.
-     */
-    _setActivationVariable(variable) {
-        try {
-            if (!GLib.find_program_in_path('dbus-update-activation-environment'))
-                return;
-
-            GLib.spawn_async(null,
-                ['dbus-update-activation-environment', variable],
-                null, GLib.SpawnFlags.SEARCH_PATH, null, null);
-        } catch (e) {
-            // Applications started from the panel still inherit it.
-        }
-    }
-
-    /**
-     * _disableGtk4Preload:
-     * Take the library back out of the environment if this instance put it
-     * there, so an applet that is gone does not preload a library that no longer
-     * exists.
-     */
-    _disableGtk4Preload() {
-        if (!this._preloadAdded)
-            return;
-
-        this._preloadAdded = false;
-        try {
-            const path = GLib.build_filenamev([
-                GLib.get_user_data_dir(), 'cinnamon-globalmenu', 'libglobalmenu-gtk4.so']);
-            const kept = (GLib.getenv('LD_PRELOAD') || '')
-                .split(':').filter(entry => entry && entry !== path);
-
-            if (kept.length)
-                GLib.setenv('LD_PRELOAD', kept.join(':'), true);
-            else
-                GLib.unsetenv('LD_PRELOAD');
-        } catch (e) {
-            // Nothing to restore.
-        }
-    }
-
     _onFocusChanged() {
         const focused = global.display.focus_window;
         const appWindow = isAppWindow(focused) ? focused : null;
@@ -2492,6 +2466,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         this._lookupToken++;
         const token = this._lookupToken;
         this._cancelMenuSwitch();
+        this._cancelRetries();
         this._optionsFallback = null;
         this._resubscribed = false;
 
@@ -2710,10 +2685,8 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
             }
 
             if (attempt < 4) {
-                GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => {
-                    this._preferOptionsMenu(win, token, attempt + 1);
-                    return GLib.SOURCE_REMOVE;
-                });
+                this._retryLater('_optionsRetryId',
+                    () => this._preferOptionsMenu(win, token, attempt + 1));
             }
         });
     }
@@ -2749,13 +2722,6 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
     }
 
     /**
-     * _appOf:
-     * The application @win belongs to.  The window tracker forgets a window's
-     * application once focus has moved away and back, so the window's WM_CLASS
-     * is looked up in the installed applications as well; that is how Writer
-     * keeps showing "LibreOffice" instead of "libreoffice-writer".
-     */
-    /**
      * _processAppName:
      * The display name of the desktop file of @win's process.
      *
@@ -2766,30 +2732,46 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
      * executable, or the directory of its script), which finds its desktop
      * file, and that file's name is the name to show.
      */
-    _processAppName(win) {
+    _processAppName(win, callback) {
         const pid = win && win.get_pid ? win.get_pid() : 0;
-        if (!pid)
-            return '';
-
-        let argv;
-        try {
-            const [ok, contents] = GLib.file_get_contents(`/proc/${pid}/cmdline`);
-            if (!ok)
-                return '';
-            argv = ByteArray.toString(contents).split('\u0000').filter(Boolean);
-        } catch (e) {
-            return '';
+        if (!pid) {
+            callback('');
+            return;
         }
 
+        // The command line is read without holding up the desktop.  The answer
+        // is not kept: a process id is used again after its process exits, and
+        // an old name would then be shown for another program.
+        Gio.File.new_for_path(`/proc/${pid}/cmdline`).load_contents_async(null, (file, res) => {
+            let name = '';
+            try {
+                const [, contents] = file.load_contents_finish(res);
+                name = this._nameFromArgv(
+                    ByteArray.toString(contents).split('\u0000').filter(Boolean));
+            } catch (e) {
+                // The process exited, or its command line is unreadable.
+            }
+
+            callback(name);
+        });
+    }
+
+    /**
+     * _nameFromArgv:
+     * The name of the desktop file of the program @argv starts, or ''.
+     *
+     * The first arguments name the program, and the script for an interpreter;
+     * the rest can be a long list of options, and every word of it costs a
+     * desktop file lookup.
+     */
+    _nameFromArgv(argv) {
         const generic = new Set(['usr', 'lib', 'lib64', 'libexec', 'bin', 'sbin',
             'share', 'opt', 'snap', 'local', 'python', 'python3', 'python2',
             'main', 'app', 'run', 'env', 'flatpak', 'application',
             'applications', 'source', 'src']);
         const words = [];
 
-        for (const arg of argv) {
-            if (arg.endsWith('.py'))
-                words.push(GLib.path_get_basename(arg).replace(/\.py$/, ''));
+        for (const arg of argv.slice(0, 4)) {
             for (const part of arg.split('/'))
                 words.push(part.replace(/\.py$/, ''));
         }
@@ -2817,6 +2799,13 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         }
     }
 
+    /**
+     * _appOf:
+     * The application @win belongs to.  The window tracker forgets a window's
+     * application once focus has moved away and back, so the window's WM_CLASS
+     * is looked up in the installed applications as well; that is how Writer
+     * keeps showing "LibreOffice" instead of "libreoffice-writer".
+     */
     _appOf(win) {
         if (!win)
             return null;
@@ -2955,11 +2944,13 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
      * The modules run inside the applications, where the applet's settings
      * cannot be read, so the list is written next to them; Flatpak
      * applications see that directory read-only, which is enough for them.
+     * That directory is the user's state directory, named after the applet.
      */
     _writeIgnoredApps() {
         try {
             const path = GLib.build_filenamev([
-                GLib.get_user_data_dir(), 'cinnamon-globalmenu', 'ignored-apps.txt']);
+                GLib.get_user_state_dir(), 'cinnamon-global-menu@mfreeman72',
+                'ignored-apps.txt']);
             const names = [];
 
             for (const entry of String(this.ignoredApps || '').split(/[,\n]/)) {
@@ -2969,10 +2960,54 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
             }
 
             GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o755);
-            GLib.file_set_contents(path, names.length ? names.join('\n') + '\n' : '');
+            const data = names.length ? names.join('\n') + '\n' : '';
+            Gio.File.new_for_path(path).replace_contents_async(
+                ByteArray.fromString(data), null, false,
+                Gio.FileCreateFlags.REPLACE_DESTINATION, null,
+                (file, res) => {
+                    try {
+                        file.replace_contents_finish(res);
+                    } catch (e) {
+                        // Only the modules read the file; without it they keep
+                        // showing menus.
+                    }
+                });
         } catch (e) {
             // Only the modules read the file; without it they keep showing menus.
         }
+    }
+
+    /**
+     * _retryLater:
+     * Run @callback once after a short wait, and keep the timer in @slot.
+     *
+     * Each retry is a one-shot timer of its own rather than one repeating
+     * timer: the work of an attempt is answered asynchronously, and the next
+     * attempt must not start before that answer is in.  The id is kept so the
+     * timer is cleared in its callback and can be stopped at any time, as the
+     * Cinnamon review rules ask.
+     */
+    _retryLater(slot, callback) {
+        this._cancelRetry(slot);
+        this[slot] = GLib.timeout_add(GLib.PRIORITY_DEFAULT, RETRY_MS, () => {
+            this[slot] = 0;
+            callback();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _cancelRetry(slot) {
+        if (this[slot]) {
+            GLib.source_remove(this[slot]);
+            this[slot] = 0;
+        }
+    }
+
+    _cancelRetries() {
+        this._cancelRetry('_gtkRetryId');
+        this._cancelRetry('_menuRetryId');
+        this._cancelRetry('_optionsRetryId');
+        this._cancelRetry('_optionsLoadId');
     }
 
     /**
@@ -2989,18 +3024,17 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         if (attempt >= 8)
             return;
 
-        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => {
+        this._retryLater('_gtkRetryId', () => {
             if (token !== this._lookupToken || this._window !== win || this._client)
-                return GLib.SOURCE_REMOVE;
+                return;
 
             if (this._loadGtkMenu(win, token, true)) {
                 this._optionsFallback = () => this._loadOptionsMenu(win, token,
                     () => this._retryGtkMenu(win, token, 0));
-                return GLib.SOURCE_REMOVE;
+                return;
             }
 
             this._retryGtkMenu(win, token, attempt + 1);
-            return GLib.SOURCE_REMOVE;
         });
     }
 
@@ -3025,9 +3059,9 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         if (attempt >= 50)
             return;
 
-        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => {
+        this._retryLater('_menuRetryId', () => {
             if (token !== this._lookupToken || this._window !== win)
-                return GLib.SOURCE_REMOVE;
+                return;
 
             // A client that published no menu yet is not an answer: it may be
             // a menu still on its way, or an export the application has
@@ -3037,11 +3071,11 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
             // empty client and showed only the application name until the
             // focus changed.
             if (this._client && this._client.getRoot().children.length)
-                return GLib.SOURCE_REMOVE;
+                return;
 
             const xid = windowXid(win);
             if (!xid)
-                return GLib.SOURCE_REMOVE;
+                return;
 
             // Every source is asked once per attempt, without the longer
             // retries of the first lookup, so one that appears later is picked
@@ -3057,7 +3091,12 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
                     return;
                 }
 
-                if (this._loadGtkMenu(win, token, true))
+                // A client that is already there and still empty is not
+                // answered by asking for that model again: the desktop's
+                // appmenu export stays empty, and its menus come from the
+                // Options module, which can register after the window.  Only
+                // a window without a client is given one here.
+                if (!this._client && this._loadGtkMenu(win, token, true))
                     return;
 
                 this._registrar.lookupOptions(xid, (optionsBus, optionsPath) => {
@@ -3072,7 +3111,6 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
                     this._retryMenuLookup(win, token, attempt + 1);
                 });
             });
-            return GLib.SOURCE_REMOVE;
         });
     }
 
@@ -3186,10 +3224,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
                 }
 
                 if (++attempts < limit) {
-                    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => {
-                        attempt();
-                        return GLib.SOURCE_REMOVE;
-                    });
+                    this._retryLater('_optionsLoadId', attempt);
                     return;
                 }
 
@@ -3223,14 +3258,25 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         // after it ("Mixer").  The Title menu wants the program alone.
         if (appId.indexOf('window:') === 0 && !this._desktopFallback) {
             const title = this._windowTitle();
-            const processName = this._processAppName(this._window);
             const desktopName = wmClass ? this._desktopAppName(wmClass) : '';
-            if (processName)
-                name = processName;
-            else if (desktopName)
+            const win = this._window;
+            if (desktopName)
                 name = desktopName;
             else if (title)
                 name = title;
+
+            // The command line names the program best, but reading it does not
+            // hold up the desktop: its name replaces the one above when it
+            // arrives, as long as the window is still the one in focus.
+            this._processAppName(win, processName => {
+                if (!processName || win !== this._window)
+                    return;
+                this._appNameText = processName;
+                this._appLabel.set_text(processName);
+                this.set_applet_tooltip(processName);
+                if (xid && processName !== wmClass)
+                    this._appNames.set(xid, processName);
+            });
         }
 
         // The window tracker falls back to an application named after the
@@ -3558,7 +3604,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         this._updateId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, UPDATE_DELAY_MS, () => {
             this._updateId = 0;
             this._updateMenus();
-            return false;
+            return GLib.SOURCE_REMOVE;
         });
     }
 
@@ -4774,7 +4820,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
     }
 
     _minimizeAppLabel() {
-        return this._appNameText ? `Minimize ${this._appNameText}` : 'Minimize';
+        return this._appNameText ? _('Minimize %s').format(this._appNameText) : _('Minimize');
     }
 
     /**
@@ -4782,7 +4828,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
      * The Minimize Others row of the Title menu.
      */
     _minimizeOthersEntry(iconColumn) {
-        const item = this._createAppEntry('Minimize Others',
+        const item = this._createAppEntry(_('Minimize Others'),
             () => this._minimizeOtherApplications(), iconColumn);
         item.setSensitive(this._hasOtherWindows());
         return item;
@@ -4797,7 +4843,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
      * the row is greyed out then.
      */
     _showAllEntry(iconColumn) {
-        const item = this._createAppEntry('Show All', () => this._showAllWindows(),
+        const item = this._createAppEntry(_('Show All'), () => this._showAllWindows(),
             iconColumn);
         item.setSensitive(this._hasAppWindows());
         return item;
@@ -4861,12 +4907,12 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
     on_applet_removed_from_panel() {
         this._lookupToken++;
         this._cancelStartupRetry();
+        this._cancelRetries();
         if (this._actionWatchId) {
             GLib.source_remove(this._actionWatchId);
             this._actionWatchId = 0;
         }
         this._clearAppMenu();
-        this._disableGtk4Preload();
 
         if (this._focusId) {
             global.display.disconnect(this._focusId);

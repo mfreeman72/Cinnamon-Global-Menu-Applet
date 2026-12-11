@@ -86,6 +86,8 @@ var Registrar = class Registrar {
         this._entries = new Map();  // xid -> {busName, path}
         this._pending = [];         // lookups queued before the bus is ready
         this._ready = false;
+        this._entriesLoaded = false;  // the cached registry has been read
+        this._clientMode = false;     // true when another service is the registrar
         this._owner = false;        // true when this process is the registrar
         this._ifaceInfo = Gio.DBusNodeInfo.new_for_xml(INTERFACE_XML).interfaces[0];
         this._nameOwnerId = 0;
@@ -94,6 +96,9 @@ var Registrar = class Registrar {
         this._objectRegistered = false;
         this._objectId = 0;
         this._conn = null;           // private connection used while we are the registrar
+        this._connecting = false;    // the private connection is being opened
+        this._connectionWaiters = []; // calls that wait for the connection
+        this._stopped = false;
         this._options = new Map();   // xid -> {busName, path} of a header bar menu
         this._optionsIfaceInfo = Gio.DBusNodeInfo.new_for_xml(OPTIONS_XML).interfaces[0];
         this._optionsObjectId = 0;
@@ -112,28 +117,38 @@ var Registrar = class Registrar {
      */
     _cachePath() {
         return GLib.build_filenamev([
-            GLib.get_user_cache_dir(), 'cinnamon-globalmenu', 'registrations.json']);
+            GLib.get_user_cache_dir(), 'cinnamon-global-menu@mfreeman72',
+            'registrations.json']);
     }
 
-    _loadEntries() {
-        try {
-            const [, contents] = GLib.file_get_contents(this._cachePath());
-            const parsed = JSON.parse(ByteArray.toString(contents));
-            if (!Array.isArray(parsed))
-                return;
+    _loadEntries(callback) {
+        Gio.File.new_for_path(this._cachePath()).load_contents_async(null, (file, res) => {
+            try {
+                const [, contents] = file.load_contents_finish(res);
+                const parsed = JSON.parse(ByteArray.toString(contents));
+                if (Array.isArray(parsed)) {
+                    for (const entry of parsed) {
+                        if (!Array.isArray(entry) || entry.length < 3)
+                            continue;
+                        const [xid, busName, path] = entry;
+                        const id = xid >>> 0;
+                        if (!id || typeof busName !== 'string' || typeof path !== 'string')
+                            continue;
 
-            for (const entry of parsed) {
-                if (!Array.isArray(entry) || entry.length < 3)
-                    continue;
-                const [xid, busName, path] = entry;
-                if (typeof busName === 'string' && typeof path === 'string')
-                    this._entries.set(xid >>> 0, { busName, path });
+                        // An application may register again while the cache is
+                        // being read; what it just said is newer than the file.
+                        if (!this._entries.has(id))
+                            this._entries.set(id, { busName, path });
+                    }
+
+                    this._pruneEntries();
+                }
+            } catch (e) {
+                // No registry yet, or it is unreadable: start with an empty one.
             }
-
-            this._pruneEntries();
-        } catch (e) {
-            // No registry yet, or it is unreadable: start with an empty one.
-        }
+            if (callback)
+                callback();
+        });
     }
 
     _pruneEntries() {
@@ -186,14 +201,27 @@ var Registrar = class Registrar {
             const entries = [];
             for (const [xid, entry] of this._entries)
                 entries.push([xid, entry.busName, entry.path]);
-            GLib.file_set_contents(path, JSON.stringify(entries));
+
+            Gio.File.new_for_path(path).replace_contents_async(
+                ByteArray.fromString(JSON.stringify(entries)), null, false,
+                Gio.FileCreateFlags.REPLACE_DESTINATION, null,
+                (file, res) => {
+                    try {
+                        file.replace_contents_finish(res);
+                    } catch (e) {
+                        // The cache is a convenience; the registry works without it.
+                    }
+                });
         } catch (e) {
             // The cache is a convenience; the registry works without it.
         }
     }
 
     start() {
-        this._loadEntries();
+        this._loadEntries(() => {
+            this._entriesLoaded = true;
+            this._markReady();
+        });
         // Watch the name first: a reload hands the name over from the old
         // instance to this one, and the release must not be missed.
         this._watchRegistrarName();
@@ -225,6 +253,8 @@ var Registrar = class Registrar {
     }
 
     stop() {
+        this._stopped = true;
+        this._connectionWaiters = [];
         if (this._saveId) {
             GLib.source_remove(this._saveId);
             this._saveId = 0;
@@ -266,7 +296,7 @@ var Registrar = class Registrar {
         this._objectRegistered = false;
         if (this._conn) {
             try {
-                this._conn.close_sync(null);
+                this._conn.close();
             } catch (e) {
                 // Already closed.
             }
@@ -334,9 +364,13 @@ var Registrar = class Registrar {
     }
 
     _startOptionsRegistry() {
-        if (!this._prepareConnection())
-            return;
+        this._prepareConnection(ok => {
+            if (ok)
+                this._registerOptionsObject();
+        });
+    }
 
+    _registerOptionsObject() {
         if (!this._optionsObjectId) {
             try {
                 this._optionsObjectId = this._conn.register_object(
@@ -405,6 +439,18 @@ var Registrar = class Registrar {
     }
 
     _becomeClient() {
+        this._clientMode = true;
+        this._markReady();
+    }
+
+    // A lookup waits until the cached registry has been read and the role of
+    // this applet (registrar or client) is known.
+    _markReady() {
+        if (this._ready || !this._entriesLoaded)
+            return;
+        if (!this._owner && !this._clientMode)
+            return;
+
         this._ready = true;
         this._flushPending();
     }
@@ -419,10 +465,18 @@ var Registrar = class Registrar {
         if (this._owner || this._nameOwnerId)
             return;
 
-        if (!this._objectRegistered) {
-            if (!this._prepareConnection())
-                return;
+        // The connection is opened without holding up the desktop, so the name
+        // is taken only once it is there.  A second call, from the name watch
+        // or from a failed lookup, waits on the same connection and then finds
+        // the name already taken.
+        this._prepareConnection(ok => {
+            if (ok && !this._owner && !this._nameOwnerId)
+                this._ownRegistrarName();
+        });
+    }
 
+    _ownRegistrarName() {
+        if (!this._objectRegistered) {
             try {
                 this._objectId = this._conn.register_object(
                     REGISTRAR_PATH, this._ifaceInfo, this._onMethodCall.bind(this), null, null);
@@ -459,8 +513,8 @@ var Registrar = class Registrar {
                 });
         }
 
-        this._ready = true;
-        this._flushPending();
+        this._clientMode = false;
+        this._markReady();
     }
 
     // The registrar package is D-Bus activatable but exits again when it is
@@ -483,26 +537,69 @@ var Registrar = class Registrar {
             });
     }
 
-    _prepareConnection() {
-        if (this._conn)
-            return true;
-
-        try {
-            const address = GLib.getenv('DBUS_SESSION_BUS_ADDRESS');
-            if (!address)
-                throw new Error('DBUS_SESSION_BUS_ADDRESS is not set');
-
-            this._conn = Gio.DBusConnection.new_for_address_sync(
-                address,
-                Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT |
-                Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
-                null, null);
-        } catch (e) {
-            global.log('Global Menu: could not open a private session bus connection: ' + e.message);
-            this._conn = null;
+    /**
+     * _prepareConnection:
+     * Open the private session bus connection, or hand out the one there is.
+     *
+     * The connection is opened without holding up the desktop, so @callback is
+     * told when it is ready.  Calls that arrive while it is being opened share
+     * the one connection.
+     */
+    _prepareConnection(callback) {
+        if (this._conn) {
+            callback(true);
+            return;
         }
 
-        return this._conn !== null;
+        this._connectionWaiters.push(callback);
+        if (this._connecting)
+            return;
+
+        const address = GLib.getenv('DBUS_SESSION_BUS_ADDRESS');
+        if (!address) {
+            global.log('Global Menu: DBUS_SESSION_BUS_ADDRESS is not set');
+            this._finishConnection();
+            return;
+        }
+
+        this._connecting = true;
+        Gio.DBusConnection.new_for_address(
+            address,
+            Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT |
+            Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+            null, null,
+            (source, res) => {
+                try {
+                    this._conn = Gio.DBusConnection.new_for_address_finish(res);
+                } catch (e) {
+                    global.log('Global Menu: could not open a private session bus connection: ' +
+                        e.message);
+                    this._conn = null;
+                }
+
+                // The applet may have been removed while the connection was
+                // being opened: close it again instead of leaving it open.
+                if (this._stopped && this._conn) {
+                    try {
+                        this._conn.close();
+                    } catch (e) {
+                        // Already closed.
+                    }
+                    this._conn = null;
+                }
+
+                this._connecting = false;
+                this._finishConnection();
+            });
+    }
+
+    _finishConnection() {
+        const waiters = this._connectionWaiters;
+        this._connectionWaiters = [];
+
+        const ok = this._conn !== null && !this._stopped;
+        for (const waiter of waiters)
+            waiter(ok);
     }
 
     _flushPending() {

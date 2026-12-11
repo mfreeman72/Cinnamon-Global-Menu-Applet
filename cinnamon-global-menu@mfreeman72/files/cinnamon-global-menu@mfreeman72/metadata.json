@@ -1,7 +1,11 @@
 {
-    "uuid": "globalmenu@cinnamon.local",
+    "uuid": "cinnamon-global-menu@mfreeman72",
     "name": "Cinnamon Global Menu",
     "description": "A macOS-style global menu bar: the focused application's menu is shown in the panel",
-    "icon": "view-list-symbolic",
-    "max-instances": 1
+    "version": "1.0.0",
+    "max-instances": 1,
+    "cinnamon-version": [
+        "6.4",
+        "6.6"
+    ]
 }

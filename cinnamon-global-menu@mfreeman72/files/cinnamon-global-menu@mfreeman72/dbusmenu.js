@@ -335,7 +335,7 @@ var MenuClient = class MenuClient {
         this._refreshId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 30, () => {
             this._refreshId = 0;
             this.refresh();
-            return false;
+            return GLib.SOURCE_REMOVE;
         });
     }
 
