@@ -2682,20 +2682,42 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
      * Background, Display Settings, ….  The GTK module exports them for the
      * desktop window, so the panel can show them when no application window is
      * in focus.
+     *
+     * Nemo can keep more than one desktop window, one for each monitor, and a
+     * window without an exported menu gives the panel nothing to show.  So a
+     * window that exports a menu bar is taken first - the one in focus, when the
+     * desktop was clicked on that monitor - and a window that exports nothing is
+     * only the last resort.
      */
     _desktopWindow() {
+        let fallback = null;
         try {
+            const windows = [];
             for (const actor of global.get_window_actors()) {
                 const win = actor.meta_window;
                 if (win && win.get_window_type() === Meta.WindowType.DESKTOP
                         && windowXid(win))
+                    windows.push(win);
+            }
+
+            // The desktop the person just clicked comes first.
+            const focused = global.display.focus_window;
+            if (focused && windows.indexOf(focused) > 0) {
+                windows.splice(windows.indexOf(focused), 1);
+                windows.unshift(focused);
+            }
+
+            for (const win of windows) {
+                if (this._appmenuMenubarPath(win))
                     return win;
+                if (!fallback)
+                    fallback = win;
             }
         } catch (e) {
             // No window actors: nothing to fall back to.
         }
 
-        return null;
+        return fallback;
     }
 
     _onFocusChanged() {
