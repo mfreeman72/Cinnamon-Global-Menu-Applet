@@ -13,6 +13,7 @@ const Applet = imports.ui.applet;
 const ByteArray = imports.byteArray;
 const Cinnamon = imports.gi.Cinnamon;
 const Clutter = imports.gi.Clutter;
+const Gdk = imports.gi.Gdk;
 const GLib = imports.gi.GLib;
 const Gio = imports.gi.Gio;
 const Gtk = imports.gi.Gtk;
@@ -44,8 +45,17 @@ const UPDATE_DELAY_MS = 30;
 // being painted and hovered, which is what the GJS "paint(), a vfunc" storm
 // came from while sweeping through a large menu bar.  The wait is reset by each
 // change, so the rows are rebuilt once the application has stopped changing
-// them, rather than between every two submenus.
-const OPEN_MENU_REFILL_DELAY_MS = 300;
+// them, rather than between every two submenus.  It is short: the rows of a
+// menu are built before it opens, so a rebuild here only puts in what the
+// application answered while the menu was already on the screen.
+const OPEN_MENU_REFILL_DELAY_MS = 120;
+
+// How long to wait before building the next menu of the bar ahead of time, and
+// between asking the application for a menu and building its rows (see
+// _warmStep).  A menu that is built in one step of its own is never built in
+// the step that opens it, which is what made a large menu look like it was
+// being made after the click.
+const PREWARM_GAP_MS = 60;
 
 // How long the previous application's menus stay up while the newly focused
 // one is looked up.  Its menus are published a moment after the window gets
@@ -66,6 +76,9 @@ const ACTION_WINDOW_POLL_MS = 50;
 // How many windows the panel remembers the menu bar of, so returning to one of
 // them draws its bar at once instead of waiting for its menus again.
 const BAR_CACHE_MAX = 20;
+
+// How many applications' menus are remembered on disk (see _saveMenuMemory).
+const MEMORY_APPS_MAX = 8;
 
 // How long to keep looking for the desktop window after login.  Cinnamon starts
 // its applets before Nemo has drawn the desktop, and once the session is up
@@ -88,6 +101,17 @@ const HAMBURGER_MENUS = [
     { label: 'Edit', words: /\b(undo|redo|copy|paste|move|select|cut|search|find|delete|repeat|insert|duplicate|overwrite|write|remove|history|clear|replace|comment)\b/i },
     { label: 'View', words: /\b(view|reload|refresh|full|screen|fullscreen|zoom|style|page|show|normal|layout|sidebar|toolbar|status|sort|columns|grid)\b/i },
 ];
+
+// The names a menu of the menu bar can have: the menus the applet builds for a
+// hamburger menu, and the Help menu it builds around the application's help.
+const MENU_BAR_NAMES = new Set(
+    HAMBURGER_MENUS.map(menu => menu.label.toLowerCase()).concat(['help']));
+
+// The parts of a path that name no program (see _nameFromArgv).
+const GENERIC_PATH_WORDS = new Set(['usr', 'lib', 'lib64', 'libexec', 'bin', 'sbin',
+    'share', 'opt', 'snap', 'local', 'python', 'python3', 'python2',
+    'main', 'app', 'run', 'env', 'flatpak', 'application',
+    'applications', 'source', 'src']);
 
 // The entries that belong in Help.  These match the whole label rather than a
 // word in it: "Report a Problem" is help, "Show Report" is not, and a row
@@ -156,9 +180,34 @@ function cleanLabel(label) {
 }
 
 /**
+ * menuText:
+ * A menu label without the ellipsis that marks an entry asking for something
+ * ("Open…"), for matching against the words the applet knows.
+ */
+function menuText(label) {
+    return cleanLabel(label).replace(/\s*(…|\.\.\.)\s*$/, '').trim();
+}
+
+// Keys GTK names in full get the short name a menu uses, so a row stays narrow:
+// "Shift+Esc" fits where "Shift+Escape" does not.  The mark a key carries is
+// used where GTK names it in full - "Ctrl+\", not "Ctrl+Backslash" - because
+// that is what the key says.
+const SHORT_KEY_NAMES = new Map([
+    [Gdk.KEY_Escape, 'Esc'],
+    [Gdk.KEY_Return, 'Ent'],
+    [Gdk.KEY_KP_Enter, 'Ent'],
+    [Gdk.KEY_BackSpace, 'Back'],
+    [Gdk.KEY_Delete, 'Del'],
+    [Gdk.KEY_backslash, '\\'],
+]);
+
+/**
  * formatAccel:
  * Turn a GTK accelerator ("<Primary>q") into the text shown on the right of a
  * menu item ("Ctrl+Q").
+ *
+ * A few keys get their short name, so a shortcut with several modifiers does
+ * not push the text of the row to the left.
  */
 function formatAccel(accel) {
     if (!accel)
@@ -166,11 +215,101 @@ function formatAccel(accel) {
     try {
         const [key, modifiers] = Gtk.accelerator_parse(accel);
         if (!key)
-            return accel;
-        return Gtk.accelerator_get_label(key, modifiers) || accel;
+            return plainAccel(accel);
+
+        const label = Gtk.accelerator_get_label(key, modifiers);
+        if (!label)
+            return plainAccel(accel);
+
+        const short = SHORT_KEY_NAMES.get(key);
+        if (!short)
+            return label;
+
+        // Only the name of the key is replaced: the modifiers keep the names
+        // of the user's language.
+        const plus = label.lastIndexOf('+');
+        return plus === -1 ? short : label.slice(0, plus + 1) + short;
     } catch (e) {
-        return accel;
+        return plainAccel(accel);
     }
+}
+
+/**
+ * plainAccel:
+ * The readable text of an accelerator GTK cannot read.
+ *
+ * GTK wants the name of a key, not the mark on it ("comma", not ","), and a
+ * program may send something it does not know.  The parts are then named here,
+ * so that a row never shows a name like "<Primary>" - that is GTK's name for
+ * the Ctrl key of the desktop, and it says nothing to the person reading the
+ * menu.
+ */
+const ACCEL_MODIFIERS = {
+    primary: 'Ctrl', control: 'Ctrl', ctrl: 'Ctrl',
+    shift: 'Shift',
+    alt: 'Alt', mod1: 'Alt',
+    super: 'Super', win: 'Super', mod4: 'Super', meta: 'Super',
+};
+
+// The keys a program can name, and the mark each one carries.
+const ACCEL_KEYS = {
+    escape: 'Esc', esc: 'Esc', return: 'Ent', enter: 'Ent', kp_enter: 'Ent',
+    backspace: 'Back', delete: 'Del', del: 'Del', tab: 'Tab', space: 'Space',
+    comma: ',', period: '.', semicolon: ';', slash: '/', backslash: '\\',
+    bracketleft: '[', bracketright: ']', grave: '`', equal: '=',
+    apostrophe: "'", plus: '+', minus: '-',
+};
+
+/**
+ * plainKey:
+ * The text of a key a program names ("backslash", "BackSpace", "q").
+ */
+function plainKey(name) {
+    const named = ACCEL_KEYS[name.toLowerCase()];
+    return named || (name.length === 1 ? name.toUpperCase() : name);
+}
+
+/**
+ * plainAccel:
+ * The readable text of an accelerator GTK cannot read.
+ *
+ * GTK wants the name of a key, not the mark on it ("comma", not ","), and a
+ * program may send something it does not know.  Both forms are named here, the
+ * one GTK writes ("<Primary><Shift>backslash") and the text a program prints in
+ * its own menu ("Ctrl+Backslash"), so no row shows a name like "<Primary>" -
+ * that is GTK's name for the Ctrl key of the desktop, and it says nothing to
+ * the person reading the menu.
+ */
+function plainAccel(accel) {
+    if (typeof accel !== 'string')
+        return '';
+
+    const text = accel.trim();
+    if (!text)
+        return '';
+
+    // The text form: the modifiers and the key, joined by plus signs.  The key
+    // comes last, and "Ctrl++" keeps its own plus sign as the key.
+    if (text.indexOf('<') === -1 && text.indexOf('+') !== -1) {
+        const parts = text.split('+');
+        const key = parts.pop() || '+';
+        const names = parts.filter(part => part.trim())
+            .map(part => ACCEL_MODIFIERS[part.trim().toLowerCase()] || part.trim());
+        return names.concat([plainKey(key)]).join('+');
+    }
+
+    let prefix = '';
+    const rest = text.replace(/<([^>]+)>/g, (all, name) => {
+        const modifier = ACCEL_MODIFIERS[name.trim().toLowerCase()];
+        if (modifier)
+            prefix += modifier + '+';
+        return '';
+    }).trim();
+
+    if (!rest)
+        return prefix.replace(/\+$/, '');
+
+    return prefix + plainKey(rest);
 }
 
 /**
@@ -204,6 +343,21 @@ function isBlankItem(item) {
 
     return cleanLabel(item.label || '').trim() === ''
         && !iconGIcon(item) && !item.iconName;
+}
+
+/**
+ * setClient:
+ * Record which application's tree an entry belongs to.
+ *
+ * The record is kept off the entry's own properties: the client holds the
+ * entry's tree, so an entry that held the client would close a circle, and
+ * describing the tree then failed (JSON.stringify throws on a cycle).  That
+ * error stopped every update of the panel, so the shortcuts of a large menu
+ * never came in.
+ */
+function setClient(item, client) {
+    Object.defineProperty(item, '__client',
+        { value: client, writable: true, configurable: true });
 }
 
 /**
@@ -435,14 +589,69 @@ function isAboutItem(item) {
  * clients do not keep action names in the tree they build, so the label is
  * what we have to go by.
  *
- * "Close" is not one of them.  It closes a window or a document, which is not
- * the same thing: LibreOffice's File → Close closes the document and goes back
- * to the Start Center, while its Quit ends the whole program.  A Close entry
- * always stays where the application put it (see _liftsQuitItem).
+ * "Close" is mostly not one of them.  It closes a window or a document, which
+ * is not the same thing: LibreOffice's File → Close closes the document and
+ * goes back to the Start Center, while its Quit ends the whole program.  A
+ * Close entry with the shortcut of a Quit is the exception (see
+ * quitsWithCtrlQ).
  */
 function isQuitItem(item) {
     return isLeafItem(item)
         && /\b(quit|exit)\b/i.test(cleanLabel(item.label || ''));
+}
+
+/**
+ * isQuitAccel:
+ * Whether @accel is Ctrl+Q, the shortcut programs usually give Quit.
+ *
+ * Applications send an accelerator in GTK's notation ("<Primary>q") or as the
+ * text Qt puts on screen ("Ctrl+Q"); gtk_accelerator_parse() reads both.
+ */
+function isQuitAccel(accel) {
+    if (!accel)
+        return false;
+    try {
+        // The same shortcut can be written in more than one way ("<Primary>q",
+        // "Ctrl+Q"), and the key of the text form comes out in another case,
+        // so the two are compared as the label a user reads.
+        const [key, mods] = Gtk.accelerator_parse(accel);
+        const [quitKey, quitMods] = Gtk.accelerator_parse('<Primary>q');
+
+        if (key && quitKey)
+            return Gtk.accelerator_get_label(key, mods)
+                === Gtk.accelerator_get_label(quitKey, quitMods);
+
+        // A shortcut GTK cannot read is the text Qt shows, "Ctrl+Q"; it is
+        // compared as text.
+        return /^(ctrl|control|primary)\s*\+\s*q$/i.test(accel.trim());
+    } catch (e) {
+        return false;
+    }
+}
+
+/**
+ * quitsWithCtrlQ:
+ * A Close entry that ends the whole program.
+ *
+ * A program can name its Quit row after what it does to its windows:
+ * Document Viewer's "Close all windows" closes every window and ends the
+ * program, and it carries Ctrl+Q.  The shortcut is what tells: a Close row
+ * with another shortcut closes one window (Ctrl+W in most programs), and the
+ * file manager's "Close all windows" is left alone, because the desktop it
+ * draws has to keep running (see _leavesQuitRowOut).
+ */
+function quitsWithCtrlQ(item) {
+    return isLeafItem(item)
+        && /\bclose\b/i.test(cleanLabel(item.label || ''))
+        && isQuitAccel(item.accel);
+}
+
+/**
+ * isQuitLikeItem:
+ * A row the panel treats as the application's Quit.
+ */
+function isQuitLikeItem(item) {
+    return isQuitItem(item) || quitsWithCtrlQ(item);
 }
 
 /**
@@ -455,7 +664,7 @@ function isPreferenceItem(item) {
     if (!isLeafItem(item))
         return false;
 
-    const label = cleanLabel(item.label || '').replace(/\s*(…|\.\.\.)\s*$/, '').trim();
+    const label = menuText(item.label);
     return PREFERENCE_LABEL.test(label);
 }
 
@@ -493,7 +702,7 @@ function isHelpItem(item) {
     if (!isLeafItem(item))
         return false;
 
-    const label = cleanLabel(item.label || '').replace(/\s*(…|\.\.\.)\s*$/, '').trim();
+    const label = menuText(item.label);
     return /^help$/i.test(label);
 }
 
@@ -512,7 +721,7 @@ function isHelpContentItem(item, links) {
     if (!isLeafItem(item) || isAboutItem(item) || isPreferenceItem(item))
         return false;
 
-    const label = cleanLabel(item.label || '').replace(/\s*(…|\.\.\.)\s*$/, '').trim();
+    const label = menuText(item.label);
     return HELP_LABELS.test(label) || (!!links && HELP_LINK_WORDS.test(label));
 }
 
@@ -872,6 +1081,8 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
 
         this._menusManager = null;  // manager for every menu of the applet
         this._menus = [];           // PopupMenus of the current application
+        this._menuMemory = new Map(); // what each app published for each menu
+        this._memorySaveId = 0;     // timer writing that memory to disk
         this._menusClient = null;   // the client those menus were built from
         this._barCache = new Map();  // window id -> the labels of its bar
         this._pendingWindow = null;  // window whose name waits for its menus
@@ -890,6 +1101,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         this._optionsLoadId = 0;
         this._optionsFallback = null;  // used when a menu bar turns out empty
         this._window = null;
+        this._removed = false;      // the applet has left the panel
         this._app = null;
         this._appNameText = '';
         this._appMenuHasQuit = false;
@@ -916,10 +1128,20 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         this._appNames = new Map();   // window id -> application name
         this._desktopNames = new Map(); // window class -> name from its desktop file
         this._updateId = 0;
+        this._warmId = 0;           // timer building menus ahead of time
+        this._warmIndex = 0;        // the menu that build is at
+        this._warmSeen = 0;         // menus looked at in this pass
         this._lookupToken = 0;
         this._actionWatchId = 0;     // timer raising a window a menu entry opened
         this._desktopFallback = false; // the desktop's menus stand in for a window
         this._appMenuEmpty = true;
+
+        // The menus are built once the memory is read, so the first menu
+        // already has the shortcuts and the greyed rows of the last time.
+        this._loadMenuMemory(() => {
+            if (!this._removed)
+                this._onFocusChanged();
+        });
 
         this.settings = new Settings.AppletSettings(this, metadata.uuid, instanceId);
         this.settings.bind('show-app-name', 'showAppName', () => this._onAppMenuSettingChanged());
@@ -955,8 +1177,6 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         this._focusId = global.display.connect('notify::focus-window', () => this._onFocusChanged());
         this._editModeId = global.settings.connect('changed::panel-edit-mode',
             () => this._onEditModeChanged());
-
-        this._onFocusChanged();
     }
 
     // ---------------------------------------------------------------------
@@ -1091,14 +1311,19 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
      * _liftsQuitItem:
      * Whether @item is left out of its menu for the Title menu's Quit.
      *
-     * Quit and Exit are.  A Close entry never is: closing a window or a
-     * document is not quitting the program, so the Close stays where the
-     * application put it, next to the Title menu's Quit.  That holds for an
-     * application with no Quit of its own as well, so Nemo keeps its Close and
-     * Close all windows rows and the Title menu adds a Quit beside them.
+     * Quit and Exit are.  A Close entry is not: closing a window or a document
+     * is not quitting the program, so the Close stays where the application
+     * put it, next to the Title menu's Quit.  That holds for an application
+     * with no Quit of its own as well: Nemo keeps its Close and Close all
+     * windows rows, and its windows close from them, since the file manager
+     * gets no Quit to put beside them.
+     *
+     * A "Close all windows" row with Ctrl+Q quits the program itself
+     * (Document Viewer), so it is lifted like a Quit; the file manager's one
+     * is not lifted and keeps its place (see _leavesQuitRowOut).
      */
     _liftsQuitItem(item) {
-        return isQuitItem(item);
+        return isQuitLikeItem(item);
     }
 
     /**
@@ -1108,11 +1333,15 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
      * A Quit or Exit row is moved to the Title menu, which holds it while the
      * panel shows an application.  The file manager is left out of that: it
      * draws the desktop, which has to stay, so its Quit row is dropped instead
-     * of moved.
+     * of moved.  A Close row that only counts as a Quit because of its
+     * shortcut stays in the file manager's menu: the row belongs to the file
+     * manager, and nothing stands in for it.
      */
     _leavesQuitRowOut(item) {
-        return this._liftsQuitItem(item)
-            && (this._appMenuHasQuit || this._isFileManager());
+        if (this._isFileManager())
+            return isQuitItem(item);
+
+        return this._liftsQuitItem(item) && this._appMenuHasQuit;
     }
 
     /**
@@ -1296,7 +1525,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         // (usually Help, or the hamburger menu) to the top of the application
         // menu.
         for (const item of this._aboutItems) {
-            item.__client = this._client;
+            setClient(item, this._client);
             addEntry(this._aboutLabel(item.label), () => this._activateItem(item),
                 item.accel);
         }
@@ -1304,7 +1533,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         // The preferences follow it, as macOS keeps "Settings…" under "About".
         groupStart();
         for (const item of this._preferenceItems) {
-            item.__client = this._client;
+            setClient(item, this._client);
             addEntry(cleanLabel(item.label), () => this._activateItem(item),
                 item.accel);
         }
@@ -1345,7 +1574,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
 
         let any = false;
         const addRow = child => {
-            child.__client = this._client;
+            setClient(child, this._client);
             const item = this._createShellItem(child, false, iconColumn);
             if (!item)
                 return;
@@ -1419,6 +1648,23 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
     }
 
     /**
+     * _placeAccel:
+     * Put the shortcut of a row at its right edge, as an application's own
+     * menu does.
+     *
+     * A menu row is not a plain box: Cinnamon gives every actor of a row a
+     * column of its own, and the column of the shortcut is as wide as the
+     * shortcut's text.  That leaves the shortcut right after the label, not at
+     * the end of the row.  Added again with a span of -1, the column of the
+     * shortcut takes the rest of the row, and its text is drawn at the end of
+     * that column - the right edge, as in the application's own menu.
+     */
+    _placeAccel(item) {
+        item.removeActor(item._accel);
+        item.addActor(item._accel, { span: -1, align: St.Align.END });
+    }
+
+    /**
      * _createAppEntry:
      * A row the panel adds to the Title menu, laid out like the application's
      * own rows.
@@ -1433,12 +1679,11 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         const item = new PopupMenu.PopupIndicatorMenuItem(label);
         item.connect('activate', activate);
 
-        // The keybinding the application labels the entry with goes with it,
-        // right-aligned in the row as in the menu the entry came from.
         const text = formatAccel(accel);
         if (text) {
             item.setAccel(text);
             item._accel.add_style_class_name('globalmenu-accel');
+            this._placeAccel(item);
         }
 
         if (iconColumn) {
@@ -1517,7 +1762,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
      * button it landed on instead, so one click moves the menu.
      */
     _clickSwitchesMenus() {
-        return this.menuClickMode === 'mac';
+        return this._hoverSwitchesMenus();
     }
 
     /**
@@ -2116,23 +2361,14 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
     }
 
     _spawn(argv) {
-        try {
-            Util.spawn(argv);
-        } catch (e) {
-            global.logError(`Global Menu: could not run ${argv[0]}: ${e.message}`);
-        }
+        // Util.spawn reports a command it cannot start itself.
+        Util.spawn(argv);
     }
 
     _spawnCommandLine(command) {
-        // The command comes from the user's own setting.  It is split here so
-        // that it is started as an argument list, without a shell.
-        try {
-            const [ok, argv] = GLib.shell_parse_argv(command);
-            if (ok && argv.length)
-                Util.spawn(argv);
-        } catch (e) {
-            global.logError(`Global Menu: could not run ${command}: ${e.message}`);
-        }
+        // The command comes from the user's own setting.  Cinnamon splits it
+        // into an argument list, without a shell, and reports a failure.
+        Util.spawnCommandLine(command);
     }
 
     // ---------------------------------------------------------------------
@@ -2156,6 +2392,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
                 if (Array.isArray(parsed)) {
                     loaded = parsed
                         .filter(recent => recent && typeof recent.id === 'string'
+                            && typeof recent.name === 'string'
                             && recent.id.indexOf('window:') !== 0)
                         .slice(0, RECENT_APPS_MAX);
                 }
@@ -2388,19 +2625,40 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
      * their own button, so they share this handler instead of each repeating it.
      * @entry is the menu bar entry the menu belongs to: only those report their
      * opening and closing to the application.
+     *
+     * The entry the button was made for is not always the one the menu now
+     * holds.  A window the panel has seen before draws its bar at once from the
+     * labels it remembers, and its menus are filled from the tree a moment
+     * later; that first drawing has no entries of its own.  The menu's current
+     * entry is used, or an application would be asked about the wrong one - or,
+     * as with DaVinci Resolve, not be asked at all, and never publish the
+     * shortcuts of its menus.
      */
     _trackMenuButton(button, menu, entry) {
         menu.connect('open-state-changed', (m, open) => {
+            const item = menu._barItem || entry;
+
             if (open) {
                 button.add_style_class_name('globalmenu-open');
-                if (entry)
-                    this._notifyOpened(entry);
+                if (item)
+                    this._notifyOpened(item);
                 return;
             }
 
             button.remove_style_class_name('globalmenu-open');
-            if (entry)
-                this._notifyClosed(entry);
+            if (item)
+                this._notifyClosed(item);
+
+            // The menus that were held back while this one was open are
+            // built now (see _warmStep).
+            this._scheduleWarm();
+        });
+
+        // The pointer resting on a menu of the bar says which one comes next:
+        // its rows are built before those of the menus further along.
+        button.connect('enter-event', () => {
+            this._warmMenu(menu);
+            return Clutter.EVENT_PROPAGATE;
         });
     }
 
@@ -2765,10 +3023,6 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
      * desktop file lookup.
      */
     _nameFromArgv(argv) {
-        const generic = new Set(['usr', 'lib', 'lib64', 'libexec', 'bin', 'sbin',
-            'share', 'opt', 'snap', 'local', 'python', 'python3', 'python2',
-            'main', 'app', 'run', 'env', 'flatpak', 'application',
-            'applications', 'source', 'src']);
         const words = [];
 
         for (const arg of argv.slice(0, 4)) {
@@ -2778,7 +3032,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
 
         for (const word of words) {
             const token = (word || '').toLowerCase();
-            if (token.length < 4 || generic.has(token))
+            if (token.length < 4 || GENERIC_PATH_WORDS.has(token))
                 continue;
 
             const info = this._desktopInfo(`${token}.desktop`);
@@ -2819,7 +3073,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
             return null;
 
         try {
-            const appSystem = imports.gi.Cinnamon.AppSystem.get_default();
+            const appSystem = Cinnamon.AppSystem.get_default();
             return appSystem.lookup_startup_wmclass(wmClass)
                 || appSystem.lookup_desktop_wmclass(wmClass)
                 || null;
@@ -3256,9 +3510,10 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         // the document or project as well ("Hydrogen 1.2.0-beta - Untitled
         // Song"), and a window of the same application may not even be named
         // after it ("Mixer").  The Title menu wants the program alone.
+        const desktopName = wmClass ? this._desktopAppName(wmClass) : '';
+
         if (appId.indexOf('window:') === 0 && !this._desktopFallback) {
             const title = this._windowTitle();
-            const desktopName = wmClass ? this._desktopAppName(wmClass) : '';
             const win = this._window;
             if (desktopName)
                 name = desktopName;
@@ -3269,13 +3524,16 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
             // hold up the desktop: its name replaces the one above when it
             // arrives, as long as the window is still the one in focus.
             this._processAppName(win, processName => {
-                if (!processName || win !== this._window)
+                if (!processName || win !== this._window || this._removed)
                     return;
                 this._appNameText = processName;
                 this._appLabel.set_text(processName);
                 this.set_applet_tooltip(processName);
                 if (xid && processName !== wmClass)
                     this._appNames.set(xid, processName);
+                // "Quit App.py" and "About App.py" name the program, so the
+                // Title menu is built again with the name that just came in.
+                this._buildAppMenu();
             });
         }
 
@@ -3289,10 +3547,14 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
             // when it cannot match the window to a desktop file.  The desktop
             // file's name is the better one; a name remembered for the window is
             // only a fallback, since the window id may have been used before.
-            const desktopName = wmClass ? this._desktopAppName(wmClass) : '';
+            // An application the tracker knows keeps its own name, even when
+            // that name is the window class (Rhythmbox is called that): the
+            // name remembered for the window id may be another program's, as
+            // X11 hands the id of a closed window to the next one.
+            const known = !!app && appId.indexOf('window:') !== 0;
             if (desktopName)
                 name = desktopName;
-            else if (xid && this._appNames.has(xid))
+            else if (!known && xid && this._appNames.has(xid))
                 name = this._appNames.get(xid);
             else if (wmClass)
                 name = wmClass;
@@ -3315,7 +3577,10 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         if (hostLabel && isTitleMenuLabel(hostLabel, name.toLowerCase()))
             name = hostLabel;
 
-        if (xid && name && name !== wmClass)
+        // A name a wrong entry held for this window id is replaced, so a later
+        // focus change, when the tracker has forgotten the window, shows the
+        // name of the program that is really there.
+        if (xid && name)
             this._appNames.set(xid, name);
 
         this._appNameText = name;
@@ -3590,6 +3855,12 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
                 this._menusManager.removeMenu(menu);
             menu.destroy();
         }
+        if (this._warmId) {
+            GLib.source_remove(this._warmId);
+            this._warmId = 0;
+        }
+        this._warmIndex = 0;
+        this._warmSeen = 0;
         this._menus = [];
         this._menusClient = null;
         this._buttons = [];
@@ -3656,7 +3927,8 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
 
         // What this window's bar holds, for the next time it is focused: the
         // panel draws it straight away then instead of waiting for this tree.
-        this._rememberBar(this._window, items.map(item => item.label || ''));
+        this._rememberBar(this._menuOwnerWindow || this._window,
+            items.map(item => item.label || ''));
 
         // The previous application's menus are not this window's: as soon as
         // its own tree says it has none, they come down, rather than waiting
@@ -3722,6 +3994,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
 
         if (items.length !== this._menus.length) {
             this._rebuildMenus(items);
+            this._scheduleWarm();
             return;
         }
 
@@ -3729,10 +4002,11 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
             const label = this._buttons[i].get_child();
             if (label)
                 label.set_text(cleanLabel(items[i].label));
-            items[i].__client = this._client;
+            setClient(items[i], this._client);
             this._queuePopulate(items[i], this._menus[i], i);
         }
         this._syncVisibility();
+        this._scheduleWarm();
     }
 
     /**
@@ -3745,12 +4019,21 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
      * have every row of every menu built again for it.
      */
     _queuePopulate(item, menu, index) {
+        // The entry this menu belongs to, for the build ahead of opening.
+        menu._barItem = item;
+
         const signature = this._itemSignature(item);
         if (signature === this._menuSignatures[index] && menu._prepareOpen === null)
             return;
 
         this._menuSignatures[index] = signature;
-        const fill = () => this._populate(item, menu._section);
+
+        // Rows built while the menu is on the screen are built from the tree as
+        // it is now, and what they show is kept for the next time it opens; a
+        // menu that is being closed or is still shut starts from what the
+        // application gave the last time (see _applyMemory).
+        const fill = live => this._populate(item, menu._section, false, undefined,
+            this._memoryFor(item.label), undefined, live);
 
         if (menu.isOpen) {
             // Not while the menu is being swept through: wait until the tree
@@ -3764,14 +4047,421 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
                     menu._refillId = 0;
                     if (menu.isOpen) {
                         menu._prepareOpen = null;
-                        fill();
+                        fill(true);
                     }
                     return GLib.SOURCE_REMOVE;
                 });
             return;
         }
 
-        menu._prepareOpen = fill;
+        menu._prepareOpen = () => fill(false);
+    }
+
+    /**
+     * _scheduleWarm:
+     * Build the rows of the menus ahead of time, one menu per slice of idle
+     * time.
+     *
+     * A menu bar can hold far more rows than the panel may build while the
+     * user waits: DaVinci Resolve's holds 1683 rows over 15 menus, and the rows
+     * of one menu take up to 130 ms to build.  Built when the menu opens, they
+     * look like a menu that is being made after the click.  Built here, while
+     * no menu is open, every menu is complete when it is opened.
+     */
+    _scheduleWarm() {
+        if (this._warmId || !this._client || this._menus.length === 0)
+            return;
+
+        this._warmId = GLib.timeout_add(GLib.PRIORITY_DEFAULT_IDLE, PREWARM_GAP_MS,
+            () => {
+                this._warmId = 0;
+                this._warmStep();
+                return GLib.SOURCE_REMOVE;
+            });
+    }
+
+    /**
+     * _warmMenu:
+     * Build @menu's rows before those of the menus after it.
+     *
+     * The pointer resting on a menu of the bar is the sign of which menu comes
+     * next; without it a menu at the end of the bar waits for every menu before
+     * it.
+     */
+    _warmMenu(menu) {
+        const index = this._menus.indexOf(menu);
+        if (index === -1)
+            return;
+
+        this._warmIndex = index;
+        this._warmSeen = 0;
+        this._scheduleWarm();
+    }
+
+    /**
+     * _warmStep:
+     * Build the rows of one menu, then ask for the next step.
+     *
+     * The rows are built from the tree the application published, and the
+     * application is not asked for the menu here: DaVinci Resolve takes the
+     * keyboard of the whole desktop for itself when it is asked for a menu
+     * that is not being shown, and never gives it back.  A shortcut that a
+     * program publishes only when its menu is shown therefore arrives when
+     * the menu is opened, as before.
+     */
+    _warmStep() {
+        // A menu that is open is being used: its rows are not changed from
+        // under the pointer.  The build goes on when it closes (see
+        // _trackMenuButton).
+        if (this._menus.some(menu => menu.isOpen))
+            return;
+
+        // One round of the bar for this pass, starting where the last pass
+        // stopped: the build can begin at the menu under the pointer, so it
+        // wraps round to the menus before it.
+        while (this._warmSeen < this._menus.length) {
+            if (this._warmIndex >= this._menus.length)
+                this._warmIndex = 0;
+
+            const index = this._warmIndex;
+            const menu = this._menus[index];
+            const item = menu._barItem;
+            this._warmSeen++;
+
+            // The bar was rebuilt, or belongs to another window, since this
+            // menu was queued: start again from the first menu of the bar, and
+            // have the bar drawn from the current tree.  Without the second
+            // step a menu could stay without its rows, because the build that
+            // would have filled it has gone.
+            if (!item || item.__client !== this._client
+                    || !menu._section || menu.actor.is_finalized()) {
+                this._warmIndex = 0;
+                this._warmSeen = 0;
+                this._scheduleUpdate();
+                return;
+            }
+
+            const signature = this._itemSignature(item);
+            if (signature === menu._warmSignature && menu._prepareOpen === null) {
+                this._warmIndex++;
+                continue;
+            }
+
+            menu._warmSignature = signature;
+            this._menuSignatures[index] = signature;
+            menu._prepareOpen = null;
+            this._warmIndex++;
+
+            // A row that cannot be built must not stop the rest: the menu is
+            // built again from the start when it is opened.
+            try {
+                this._populate(item, menu._section, false, undefined,
+                    this._memoryFor(item.label), undefined, false);
+                // Measure the rows here as well.  Laying out the 45 rows of a
+                // menu of DaVinci Resolve takes the panel longer than building
+                // them, and the measurement would otherwise be made in the
+                // step that opens the menu.
+                menu._section.actor.get_preferred_width(-1);
+                menu._section.actor.get_preferred_height(-1);
+            } catch (e) {
+                // A build that failed is not remembered: the next round of the
+                // warm pass builds the menu again, so opening it does not show
+                // a menu that is half built.
+                menu._warmSignature = '';
+                this._menuSignatures[index] = '';
+                logError(e, 'Global Menu: could not build a menu ahead of time');
+            }
+            break;
+        }
+
+        // The round is over: every menu of the bar was looked at in it.  A
+        // menu that the application changes later is queued by its own update
+        // (see _queuePopulate).
+        if (this._warmSeen >= this._menus.length) {
+            this._warmSeen = 0;
+            return;
+        }
+
+        this._scheduleWarm();
+    }
+
+    /**
+     * _rowAccel:
+     * The accelerator of a row: the one its tree holds, or the one the
+     * application gave for it the last time the menu was shown.
+     */
+    _rowAccel(item) {
+        return item.accel || item.__accel || '';
+    }
+
+    /**
+     * _rowEnabled:
+     * Whether a row may be used.
+     *
+     * A row of a menu that is not on the screen is greyed as it was when the
+     * menu was last shown; a row of an open menu follows the tree, which holds
+     * the answer that has just arrived.
+     */
+    _rowEnabled(item, live) {
+        if (!live && item.__enabled === false)
+            return false;
+        return item.enabled;
+    }
+
+    /**
+     * _memoryFor:
+     * What an application published for one of its menus, by row.
+     *
+     * Kept per application and per menu label, so the File menu of one program
+     * does not take the rows of the File menu of another.  A row is named by
+     * its labels from the menu down to it: applications keep those, while the
+     * ids of a dbusmenu change every time its menu is read again.
+     */
+    _memoryFor(label) {
+        const wmClass = this._window && this._window.get_wm_class
+            ? (this._window.get_wm_class() || '') : '';
+        const key = (wmClass || this._appNameText || 'app') + '\u0001' + cleanLabel(label);
+
+        let memory = this._menuMemory.get(key);
+        if (!memory) {
+            memory = new Map();
+            this._menuMemory.set(key, memory);
+            this._pruneMenuMemory();
+        }
+        return memory;
+    }
+
+    /**
+     * _applyMemory:
+     * Put the shortcuts and the greyed rows of the last time on the rows of a
+     * menu that is not on the screen.
+     *
+     * A value the tree holds of its own is left alone: the tree is the newer
+     * answer.  The remembered values fill in what the tree does not say.
+     */
+    _applyMemory(item, memory) {
+        const visit = (node, path) => {
+            for (const child of node.children || []) {
+                const rowPath = path.concat([cleanLabel(child.label)]);
+                const known = memory.get(rowPath.join('\u0002'));
+
+                if (known) {
+                    if (!child.accel && known.accel) {
+                        Object.defineProperty(child, '__accel',
+                            { value: known.accel, writable: true, configurable: true });
+                    }
+                    // A row whose tree names its state is left alone: the
+                    // tree may be newer than the memory (a shortcut that a
+                    // window's menu model publishes, for one).
+                    const declared = child.properties
+                        ? ('enabled' in child.properties) : true;
+                    if (known.enabled === false && child.enabled && !declared) {
+                        Object.defineProperty(child, '__enabled',
+                            { value: false, writable: true, configurable: true });
+                    }
+                }
+
+                if (child.children && child.children.length)
+                    visit(child, rowPath);
+            }
+        };
+
+        visit(item, []);
+    }
+
+    /**
+     * _menuMemoryPath:
+     * The file the memory is kept in, next to the list of ignored programs.
+     */
+    _menuMemoryPath() {
+        return GLib.build_filenamev([GLib.get_user_state_dir(),
+            'cinnamon-global-menu@mfreeman72', 'menu-memory.json']);
+    }
+
+    /**
+     * _loadMenuMemory:
+     * Read back what applications gave for their menus before the panel
+     * started, so the first menu opened after a login already has its
+     * shortcuts and its greyed rows.
+     *
+     * The file is read without holding up the panel; @callback runs when the
+     * read is over, whether it found the file or not.
+     */
+    _loadMenuMemory(callback) {
+        try {
+            Gio.File.new_for_path(this._menuMemoryPath()).load_contents_async(null,
+                (file, res) => {
+                    try {
+                        const [, contents] = file.load_contents_finish(res);
+                        const saved = JSON.parse(ByteArray.toString(contents));
+
+                        for (const app in saved) {
+                            const rows = new Map();
+                            const known = saved[app];
+
+                            for (const key in known) {
+                                const row = known[key];
+                                const entry = {};
+                                if (typeof row.a === 'string' && row.a)
+                                    entry.accel = row.a;
+                                if (row.e === false)
+                                    entry.enabled = false;
+                                rows.set(key, entry);
+                            }
+
+                            if (rows.size)
+                                this._menuMemory.set(app, rows);
+                        }
+                    } catch (e) {
+                        // There is no memory yet, or it cannot be read: the menus
+                        // start without it, as they did before.
+                    }
+                    if (callback)
+                        callback();
+                });
+        } catch (e) {
+            // The read could not be started: the menus start without the memory.
+            if (callback)
+                callback();
+        }
+    }
+
+    /**
+     * _scheduleMemorySave:
+     * Write the memory once the menus have stopped changing.
+     */
+    _scheduleMemorySave() {
+        if (this._memorySaveId)
+            return;
+
+        this._memorySaveId = GLib.timeout_add(GLib.PRIORITY_LOW, 3000, () => {
+            this._memorySaveId = 0;
+            this._saveMenuMemory();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    /**
+     * _pruneMenuMemory:
+     * Keep the memory of the last few applications only.
+     *
+     * The keys hold the application and the menu, so a whole application is
+     * dropped at a time: the menus of one program go together.
+     */
+    _pruneMenuMemory() {
+        const apps = [];
+        for (const key of this._menuMemory.keys()) {
+            const app = key.split('\u0001')[0];
+            if (!apps.includes(app))
+                apps.push(app);
+        }
+
+        while (apps.length > MEMORY_APPS_MAX) {
+            const drop = apps.shift();
+            for (const key of Array.from(this._menuMemory.keys())) {
+                if (key.split('\u0001')[0] === drop)
+                    this._menuMemory.delete(key);
+            }
+        }
+    }
+
+    /**
+     * _saveMenuMemory:
+     * Write the memory to the user's state directory.
+     *
+     * It is a help, not a record: only the menus of the last few applications
+     * are kept, and a file that cannot be written is dropped without a word.
+     */
+    _saveMenuMemory() {
+        try {
+            const out = {};
+
+            for (const [app, memory] of this._menuMemory) {
+                const rows = {};
+                for (const [key, known] of memory) {
+                    const row = {};
+                    if (known.accel)
+                        row.a = known.accel;
+                    if (known.enabled === false)
+                        row.e = false;
+                    rows[key] = row;
+                }
+                out[app] = rows;
+            }
+
+            const path = this._menuMemoryPath();
+            GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o755);
+            Gio.File.new_for_path(path).replace_contents_async(
+                ByteArray.fromString(JSON.stringify(out)), null, false,
+                Gio.FileCreateFlags.REPLACE_DESTINATION, null,
+                (file, res) => {
+                    try {
+                        file.replace_contents_finish(res);
+                    } catch (e) {
+                        // The memory is a help only; the menus work without it.
+                    }
+                });
+        } catch (e) {
+            // The memory is a help only; the menus work without it.
+        }
+    }
+
+    /**
+     * _rememberRow:
+     * Keep the shortcut and the state a row shows while its menu is open.
+     *
+     * An accelerator the tree has lost stays as it was: an application that
+     * drops the shortcuts of a menu when it closes (DaVinci Resolve does) must
+     * not erase them from here.
+     */
+    _rememberRow(memory, rowPath, item, withState) {
+        const accel = item.accel || '';
+        const enabled = item.enabled !== false;
+
+        // A row that shows nothing of its own is not worth a line in the file.
+        if (!accel && enabled)
+            return;
+
+        const key = rowPath.join('\u0002');
+        let known = memory.get(key);
+
+        if (!known) {
+            known = {};
+            memory.set(key, known);
+        }
+
+        if (accel)
+            known.accel = accel;
+
+        // Only a menu that is on the screen says which rows may be used: a
+        // menu that is going away may already hold its default state again.
+        if (withState)
+            known.enabled = enabled;
+    }
+
+    /**
+     * _storeMemory:
+     * Keep the shortcuts of a menu that is closing.
+     *
+     * The shortcuts are the part that a program withholds from its tree until
+     * the menu is shown, and that it may drop again afterwards, so they are
+     * kept from the tree while it still holds them.
+     */
+    _storeMemory(item) {
+        const memory = this._memoryFor(item.label);
+
+        const store = (node, path) => {
+            for (const child of node.children || []) {
+                const rowPath = path.concat([cleanLabel(child.label)]);
+                if (child.accel)
+                    this._rememberRow(memory, rowPath, child, false);
+                if (child.children && child.children.length)
+                    store(child, rowPath);
+            }
+        };
+
+        store(item, []);
+        this._scheduleMemorySave();
     }
 
     /**
@@ -3900,16 +4590,16 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
      * menu is used: an application that exports a title menu keeps its own
      * Quit there, with its keybinding, and leaves the panel's out of it.
      *
-     * A Close entry always stays in its menu, so its shortcut stays with it and
-     * is never put on the panel's Quit: an application with no Quit of its own
-     * gets a Quit row without a shortcut.
+     * A Close entry that closes one window stays in its menu, so its shortcut
+     * stays with it and is never put on the panel's Quit.  A Close entry with
+     * Ctrl+Q does quit the program, so it is read like a Quit.
      */
     _syncQuitItem(items) {
         if (this._titleHost)
             return;
 
         const found = [];
-        this._collectMenuItems(items, isQuitItem, found);
+        this._collectMenuItems(items, isQuitLikeItem, found);
 
         const quit = found[found.length - 1];
         const accel = quit && quit.accel ? quit.accel : '';
@@ -3936,16 +4626,19 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
             return items;
 
         // The export wraps the hamburger's rows in one menu called Options.  A
-        // Help menu may already stand next to it (the one this applet builds
-        // for the keyboard shortcuts, or the application's own); anything else
-        // means these are real menus, which are left as they are.
+        // menu of the menu bar may stand next to it: the Help menu this applet
+        // builds for the keyboard shortcuts, and the File menu an application
+        // exports beside its hamburger (Celluloid keeps its Open entries in
+        // one).  Such a menu - File, Edit, View, Playback or Help - takes the
+        // rows of its own kind, so File does not stand twice on the bar.
+        // Anything else means these are real menus, which are left as they are.
         const index = items.findIndex(item => item.type === 'submenu'
             && /^options$/i.test(cleanLabel(item.label || '')));
         if (index === -1)
             return items;
 
         const foreign = items.some((item, i) => i !== index && item.type !== 'separator'
-            && !/^help$/i.test(cleanLabel(item.label || '')));
+            && !MENU_BAR_NAMES.has(cleanLabel(item.label || '').toLowerCase()));
         if (foreign)
             return items;
 
@@ -4000,46 +4693,89 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         if (!moved)
             return items;
 
-        const menus = [];
+        const kept = items.filter((item, i) => i !== index);
+        const created = [];
+
         for (const menu of HAMBURGER_MENUS) {
             const entries = groups.get(menu.label);
             if (entries.length === 0)
                 continue;
 
-            menus.push({
-                type: 'submenu',
-                id: 0,
-                label: menu.label,
-                visible: true,
-                enabled: true,
-                childrenDisplay: 'submenu',
-                children: entries,
-            });
+            // A menu of that name the window exported itself takes the rows,
+            // so the bar keeps the rows the application already put there.
+            const at = kept.findIndex(item => item.type === 'submenu'
+                && cleanLabel(item.label || '').toLowerCase() === menu.label.toLowerCase());
+            if (at === -1) {
+                created.push(this._submenuItem(menu.label, entries));
+            } else {
+                kept[at] = copyMenuItem(kept[at],
+                    this._joinRows(kept[at].children || [], entries));
+            }
         }
 
         // Whatever the File, Edit and View menus did not take stays where it
         // was, in Options.
         const remaining = this._trimSeparators(rest);
+        const position = Math.min(index, kept.length);
+        kept.splice(position, 0, ...created);
         if (remaining.length > 0)
-            menus.push(copyMenuItem(host, remaining));
+            kept.splice(position + created.length, 0, copyMenuItem(host, remaining));
 
-        // Help is the last menu, as it is in a menu bar, never before Options.
-        const help = groups.get('Help');
+        // Help is the last menu, as it is in a menu bar, never before Options,
+        // and a Help menu the window exported itself is filled instead.
+        const help = this._trimSeparators(groups.get('Help'));
         if (help.length > 0) {
-            menus.push({
-                type: 'submenu',
-                id: 0,
-                label: 'Help',
-                visible: true,
-                enabled: true,
-                childrenDisplay: 'submenu',
-                children: this._trimSeparators(help),
-            });
+            const at = kept.findIndex(item => item.type === 'submenu'
+                && /^help$/i.test(cleanLabel(item.label || '')));
+            if (at === -1) {
+                kept.push(this._submenuItem('Help', help));
+            } else {
+                kept[at] = copyMenuItem(kept[at],
+                    this._joinRows(kept[at].children || [], help));
+            }
         }
 
-        const kept = items.slice();
-        kept.splice(index, 1, ...menus);
         return kept;
+    }
+
+    /**
+     * _submenuItem:
+     * A menu of the bar the panel builds itself (File, Edit, View, Help).
+     */
+    _submenuItem(label, children) {
+        return {
+            type: 'submenu',
+            id: 0,
+            label: label,
+            visible: true,
+            enabled: true,
+            childrenDisplay: 'submenu',
+            children: children,
+        };
+    }
+
+    /**
+     * _joinRows:
+     * The rows a menu holds, with @rows added at its end.
+     *
+     * A separator keeps the rows the application wrote from running into the
+     * ones the hamburger menu adds, as a menu bar separates its sections.
+     */
+    _joinRows(children, rows) {
+        const kept = children.slice();
+        if (kept.length > 0 && rows.length > 0
+                && kept[kept.length - 1].type !== 'separator')
+            kept.push({
+                type: 'separator',
+                id: 0,
+                label: '',
+                visible: true,
+                enabled: true,
+                childrenDisplay: 'none',
+                children: [],
+            });
+
+        return this._trimSeparators(kept.concat(rows));
     }
 
     /**
@@ -4153,7 +4889,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         if (this._client) {
             this._menusClient = this._client;
             for (const item of items) {
-                item.__client = this._client;
+                setClient(item, this._client);
                 this._addMenuButton(item);
             }
         }
@@ -4213,12 +4949,13 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         button.set_alignment(St.Align.MIDDLE, St.Align.MIDDLE);
 
         const menu = new GlobalMenuPopup(button, this._panelOrientation);
+        menu._barItem = item;
         this._trackMenuButton(button, menu, item);
 
-        // Built when the menu is first opened (see _queuePopulate): a menu bar
-        // of this size takes a second to build in full, and most of its menus
-        // are never opened.
-        menu._prepareOpen = () => this._populate(item, menu._section);
+        // Built ahead of opening (see _warmStep), and from what the application
+        // gave the last time when the build did not reach it.
+        menu._prepareOpen = () => this._populate(item, menu._section, false, undefined,
+            this._memoryFor(item.label), undefined, false);
         this._menuSignatures[this._menus.length] = this._itemSignature(item);
 
         this._menusManager.addMenu(menu);
@@ -4279,11 +5016,30 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
             .join('\u0001');
     }
 
-    _populate(item, container, nested, iconColumn) {
+    /**
+     * _populate:
+     * Build the rows of @item in @container.
+     *
+     * @memory holds what the application published for this menu the last time
+     * it was shown, and @rowPath is where these rows sit in it.  @live says that
+     * the menu is on the screen: its rows are then built from the tree as it is
+     * now, and what they show is kept for the next time.
+     */
+    _populate(item, container, nested, iconColumn, memory, rowPath, live) {
         container.removeAll();
 
         if (iconColumn === undefined)
             iconColumn = this._usesIconColumn(item);
+
+        if (rowPath === undefined)
+            rowPath = [];
+
+        // A menu that is not on the screen has no shortcuts and no greyed rows
+        // of its own: an application publishes them only when the menu is about
+        // to be shown.  What it gave the last time is put back here, so the menu
+        // opens with them already in place.
+        if (memory && !live && rowPath.length === 0)
+            this._applyMemory(item, memory);
 
         const rows = [];
 
@@ -4293,7 +5049,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
 
             // Which client's tree this row belongs to, so a menu that is still
             // on the panel during a switch cannot act on the new application.
-            child.__client = this._client;
+            setClient(child, this._client);
 
             // Entries that move to the application menu (About, the
             // preferences, and Quit/Exit, whose job the Title menu's Quit takes
@@ -4310,14 +5066,16 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
             if (isBlankItem(child))
                 continue;
 
-            const shellItem = this._createShellItem(child, nested, iconColumn);
-            if (!shellItem)
-                continue;
-
             // Separators are dropped at the ends of a menu and next to each
-            // other, which leaves the ones that divide its groups.
+            // other, which leaves the ones that divide its groups.  A dropped
+            // separator is not built at all.
             const separator = child.type === 'separator';
             if (separator && (rows.length === 0 || rows[rows.length - 1].separator))
+                continue;
+
+            const shellItem = this._createShellItem(child, nested, iconColumn, memory,
+                rowPath.concat([cleanLabel(child.label)]), live);
+            if (!shellItem)
                 continue;
 
             rows.push({ item: shellItem, separator });
@@ -4328,22 +5086,32 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
 
         for (const row of rows)
             container.addMenuItem(row.item);
+
+        // What the rows of an open menu show is kept, and written out once the
+        // menus have stopped changing (see _scheduleMemorySave).
+        if (live && rowPath.length === 0)
+            this._scheduleMemorySave();
     }
 
-    _createShellItem(item, nested, iconColumn) {
+    _createShellItem(item, nested, iconColumn, memory, rowPath, live) {
         if (item.type === 'separator')
             return new PopupMenu.PopupSeparatorMenuItem();
 
+        // What this row shows while its menu is on the screen is kept for the
+        // next time the menu opens.
+        if (live && memory)
+            this._rememberRow(memory, rowPath, item, true);
+
         if (item.childrenDisplay === 'section') {
             const section = new PopupMenu.PopupMenuSection();
-            this._populate(item, section, nested, iconColumn);
+            this._populate(item, section, nested, iconColumn, memory, rowPath, live);
             return section;
         }
 
         if (item.children.length > 0 || item.childrenDisplay === 'submenu') {
             const submenuItem = new PopupMenu.PopupSubMenuMenuItem(cleanLabel(item.label));
             this._addSubMenuIcon(submenuItem, item, iconColumn);
-            this._populate(item, submenuItem.menu, true);
+            this._populate(item, submenuItem.menu, true, undefined, memory, rowPath, live);
             submenuItem.menu.connect('open-state-changed', (menu, open) => {
                 if (open)
                     this._notifyOpened(item);
@@ -4356,17 +5124,18 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
                 if (top && top.scheduleScrollbarSync)
                     top.scheduleScrollbarSync();
             });
-            if (!item.enabled)
+            if (!this._rowEnabled(item, live))
                 submenuItem.setSensitive(false);
             return submenuItem;
         }
 
         const menuItem = new PopupMenu.PopupIndicatorMenuItem(cleanLabel(item.label));
 
-        const accel = formatAccel(item.accel);
+        const accel = formatAccel(this._rowAccel(item));
         if (accel) {
             menuItem.setAccel(accel);
             menuItem._accel.add_style_class_name('globalmenu-accel');
+            this._placeAccel(menuItem);
         }
 
         if (item.toggleType === 'checkmark' || item.toggleType === 'radio') {
@@ -4384,7 +5153,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         else
             menuItem.removeActor(menuItem._ornament);
 
-        if (!item.enabled)
+        if (!this._rowEnabled(item, live))
             menuItem.setSensitive(false);
 
         menuItem.connect('activate', () => this._activateItem(item));
@@ -4668,6 +5437,11 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
             return;
         this._client.sendEvent(item.id, 'closed', new GLib.Variant('i', 0),
             global.get_current_time());
+
+        // A menu of the bar keeps the shortcuts it was just showing, for the
+        // next time it opens (see _storeMemory).
+        if (this._menus.some(menu => menu._barItem === item))
+            this._storeMemory(item);
     }
 
     // ---------------------------------------------------------------------
@@ -4890,7 +5664,9 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         if (this._desktopFallback)
             return;
 
-        const windows = this._app && this._app.get_windows ? this._app.get_windows() : [];
+        // The focused window is in this list even when the tracker leaves it
+        // out of the application's windows.
+        const windows = this._appWindows();
         if (windows.length === 0) {
             this._closeFocusedWindow();
             return;
@@ -4905,6 +5681,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
     // ---------------------------------------------------------------------
 
     on_applet_removed_from_panel() {
+        this._removed = true;
         this._lookupToken++;
         this._cancelStartupRetry();
         this._cancelRetries();
@@ -4927,6 +5704,12 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
             GLib.source_remove(this._recentAppsSaveId);
             this._recentAppsSaveId = 0;
             this._saveRecentApps();
+        }
+
+        if (this._memorySaveId) {
+            GLib.source_remove(this._memorySaveId);
+            this._memorySaveId = 0;
+            this._saveMenuMemory();
         }
 
         if (this._appMenu) {

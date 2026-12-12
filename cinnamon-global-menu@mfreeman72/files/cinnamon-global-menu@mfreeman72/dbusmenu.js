@@ -73,6 +73,79 @@ function unwrapProperties(properties) {
 }
 
 /**
+ * shortcutAccel:
+ * The shortcut of a dbusmenu item, as an accelerator GTK understands, or ''.
+ *
+ * dbusmenu sends a shortcut as a list of chords, and a chord as the names of
+ * the keys to press together: [["Control", "Shift", "t"]] is Ctrl+Shift+T.
+ * Chrome and Firefox both send this form.  An exporter that sends the
+ * accelerator itself as one string is passed through unchanged.
+ */
+function shortcutAccel(shortcut) {
+    if (!Array.isArray(shortcut) || !shortcut.length)
+        return '';
+
+    if (typeof shortcut[0] === 'string')
+        return shortcut[0];
+
+    const chord = shortcut[0];
+    if (!Array.isArray(chord) || !chord.length)
+        return '';
+
+    // Modifier names, as GTK writes them between angle brackets.
+    const MODIFIERS = {
+        control: 'Primary', ctrl: 'Primary', primary: 'Primary',
+        shift: 'Shift',
+        alt: 'Alt', mod1: 'Alt',
+        super: 'Super', mod4: 'Super', meta: 'Super', win: 'Super',
+    };
+    // Keys whose character GTK spells with a name.  Chrome sends the Escape
+    // key as the control character itself, and draws it as nothing at all if
+    // it is taken as text (the Tools menu of Chrome, Shift+Esc).  The marks a
+    // keyboard has but GTK does not name by their character are here too:
+    // without them, "<Primary><Shift>," cannot be read at all, and the row
+    // shows the name of the key that GTK uses instead of a shortcut.
+    const KEY_NAMES = {
+        '+': 'plus', '-': 'minus', ' ': 'space',
+        ',': 'comma', '.': 'period', ';': 'semicolon', '/': 'slash',
+        '\\': 'backslash', '[': 'bracketleft', ']': 'bracketright',
+        '`': 'grave', '=': 'equal', '\'': 'apostrophe',
+        '\u0008': 'BackSpace', '\u0009': 'Tab', '\u000a': 'Return',
+        '\u000d': 'Return', '\u001b': 'Escape', '\u007f': 'Delete',
+    };
+
+    const modifiers = [];
+    let key = '';
+
+    for (const part of chord) {
+        if (typeof part !== 'string' || !part)
+            continue;
+
+        // A modifier can name the side of the keyboard it is on (Control_L).
+        const name = part.replace(/_[LR]$/, '');
+        const modifier = MODIFIERS[name.toLowerCase()];
+
+        if (modifier) {
+            if (!modifiers.includes(modifier))
+                modifiers.push(modifier);
+            continue;
+        }
+
+        key = KEY_NAMES[name] || name;
+    }
+
+    if (!key)
+        return '';
+
+    // A letter is written in lower case: the Shift is a modifier of its own,
+    // and GTK would read a capital letter as one more Shift.
+    if (key.length === 1)
+        key = key.toLowerCase();
+
+    return modifiers.map(modifier => '<' + modifier + '>').join('') + key;
+}
+
+/**
  * toBytes:
  * The bytes of an "ay" property, however the proxy unpacked it.
  */
@@ -97,15 +170,49 @@ var MenuItem = class MenuItem {
         this.id = id;
         this.properties = properties || {};
         this.children = [];
+        this._readIcon();
+    }
 
+    _readIcon() {
         // Qt applications whose icons come from their own resources (MuseScore)
         // send the image itself, a PNG, in "icon-data" instead of an icon name.
         // The bytes stay off the tree the panel compares; a fingerprint of them
         // stays on it, so a changed icon still redraws the menu.
         const data = toBytes(this.properties['icon-data']);
         delete this.properties['icon-data'];
-        Object.defineProperty(this, 'iconData', { value: data });
+        Object.defineProperty(this, 'iconData',
+            { value: data, writable: true, configurable: true });
         this.iconKey = data ? GLib.compute_checksum_for_data(GLib.ChecksumType.MD5, data) : '';
+    }
+
+    /**
+     * applyProperties:
+     * Take the properties the application changed and forget the ones it
+     * removed, without reading the menu again.
+     *
+     * An application sends one signal for every item it changes - DaVinci
+     * Resolve sends one for each row of a menu it is about to show - and
+     * reading the whole menu on each of them keeps its own user interface busy
+     * (its window goes black for a moment).  This is why a change is applied
+     * where it lands.
+     */
+    applyProperties(properties, removed) {
+        let icon = false;
+
+        for (const name in properties || {}) {
+            if (name === 'icon-data')
+                icon = true;
+            this.properties[name] = properties[name];
+        }
+
+        for (const name of removed || []) {
+            if (name === 'icon-data')
+                icon = true;
+            delete this.properties[name];
+        }
+
+        if (icon)
+            this._readIcon();
     }
 
     get label() {
@@ -147,6 +254,13 @@ var MenuItem = class MenuItem {
         if (this.properties.accel)
             return this.properties.accel;
 
+        // The shortcut the application published, as the keys to press.  The
+        // accelerator is used, so the panel follows the keyboard layout and
+        // the shortcut settings of the user.
+        const accel = shortcutAccel(this.properties.shortcut);
+        if (accel)
+            return accel;
+
         // The shortcut a Qt application put into the label, if any.
         const label = this.properties.label;
         if (typeof label !== 'string')
@@ -181,6 +295,8 @@ var MenuClient = class MenuClient {
         this._emptyAttempts = 0;
         this._destroyed = false;
         this._lastLayout = null;
+        this._items = new Map();
+        this._notifyId = 0;
         this._signalIds = [];
         this._errorLogged = false;
 
@@ -253,6 +369,7 @@ var MenuClient = class MenuClient {
                 return;
             }
             this._errorLogged = false;
+            this._items = new Map();
             const root = this._build(unwrap(result[1]));
 
             // A menu that is served but still empty is being filled in; ask
@@ -262,15 +379,81 @@ var MenuClient = class MenuClient {
             else
                 this._emptyAttempts = 0;
 
-            // Applications send a layout update for every little change; only
-            // redraw the panel when the tree really differs.
-            const text = JSON.stringify(root);
-            if (text === this._lastLayout)
-                return;
-            this._lastLayout = text;
-
             this._root = root;
+            this._notifyIfChanged();
+        });
+    }
+
+    /**
+     * _notifyIfChanged:
+     * Redraw the panel when the tree really differs.  Applications send a
+     * change for every little thing; the panel is not redrawn for the same
+     * tree twice.
+     */
+    _notifyIfChanged() {
+        let text;
+        try {
+            text = JSON.stringify(this._root);
+        } catch (e) {
+            // The description is only used to skip a redraw that would change
+            // nothing.  If it cannot be made, the panel is redrawn: an update
+            // that never arrives is worse than one that is not needed.
+            this._lastLayout = null;
             this._onChanged();
+            return;
+        }
+
+        if (text === this._lastLayout)
+            return;
+        this._lastLayout = text;
+        this._onChanged();
+    }
+
+    /**
+     * _applyUpdates:
+     * Put a signal's property changes into the tree.
+     *
+     * Returns TRUE when the tree has to be read again: an item the signal does
+     * not know (it was just added) changed, or an item became a submenu.
+     */
+    _applyUpdates(updated, removed) {
+        let readAgain = false;
+
+        for (const entry of updated || []) {
+            const item = this._items.get(entry[0]);
+            const properties = unwrapProperties(entry[1]);
+
+            if (item === undefined) {
+                readAgain = true;
+                continue;
+            }
+            if ('children-display' in properties)
+                readAgain = true;
+            item.applyProperties(properties, null);
+        }
+
+        for (const entry of removed || []) {
+            const item = this._items.get(entry[0]);
+
+            if (item !== undefined)
+                item.applyProperties(null, unwrap(entry[1]));
+        }
+
+        return readAgain;
+    }
+
+    /**
+     * _scheduleNotify:
+     * One redraw for a burst of changes, not one for each of them.
+     */
+    _scheduleNotify() {
+        if (this._notifyId || this._destroyed)
+            return;
+
+        this._notifyId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 30, () => {
+            this._notifyId = 0;
+            this._notifyIfChanged();
+            return GLib.SOURCE_REMOVE;
         });
     }
 
@@ -312,6 +495,10 @@ var MenuClient = class MenuClient {
             GLib.source_remove(this._retryId);
             this._retryId = 0;
         }
+        if (this._notifyId) {
+            GLib.source_remove(this._notifyId);
+            this._notifyId = 0;
+        }
         if (this._proxy) {
             for (const id of this._signalIds)
                 this._proxy.disconnectSignal(id);
@@ -325,8 +512,15 @@ var MenuClient = class MenuClient {
     _connectSignals() {
         this._signalIds.push(this._proxy.connectSignal('LayoutUpdated',
             () => this._scheduleRefresh()));
+        // A property update is applied where it lands: the application that
+        // sends one for every row keeps its menu in memory here.
         this._signalIds.push(this._proxy.connectSignal('ItemsPropertiesUpdated',
-            () => this._scheduleRefresh()));
+            (proxy, sender, parameters) => {
+                if (this._applyUpdates(parameters[0], parameters[1]))
+                    this._scheduleRefresh();
+                else
+                    this._scheduleNotify();
+            }));
     }
 
     _scheduleRefresh() {
@@ -342,6 +536,7 @@ var MenuClient = class MenuClient {
     _build(node) {
         const [id, properties, children] = node;
         const item = new MenuItem(id, unwrapProperties(properties));
+        this._items.set(id, item);
         for (const child of children || [])
             item.children.push(this._build(unwrap(child)));
         return item;
