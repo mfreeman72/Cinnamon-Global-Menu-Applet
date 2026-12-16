@@ -50,6 +50,87 @@
     color: #999999;
 }
 
+/* A row of buttons inside a menu (see _createButtonRowItem). */
+.popup-menu-item.globalmenu-button-row-item {
+    padding: 4px 8px;
+}
+
+.globalmenu-button-row {
+    spacing: 4px;
+}
+
+/* Keep the same padding in every state, so a theme hover or focus rule cannot
+ * move the buttons in the row. */
+.globalmenu-layout-button {
+    padding: 6px 10px;
+    border-radius: 6px;
+}
+
+.globalmenu-layout-button:hover {
+    padding: 6px 10px;
+    border-radius: 6px;
+    background-color: rgba(255, 255, 255, 0.10);
+}
+
+.globalmenu-layout-button:focus {
+    padding: 6px 10px;
+    border-radius: 6px;
+    background-color: rgba(255, 255, 255, 0.10);
+}
+
+.globalmenu-layout-button:active {
+    padding: 6px 10px;
+    border-radius: 6px;
+    background-color: rgba(255, 255, 255, 0.16);
+}
+
+.globalmenu-layout-button:checked {
+    padding: 6px 10px;
+    border-radius: 6px;
+    background-color: rgba(255, 255, 255, 0.10);
+}
+
+.globalmenu-layout-button-content {
+    spacing: 3px;
+}
+
+.globalmenu-layout-button-content .globalmenu-layout-button-icon {
+    icon-size: 20px;
+}
+
+/* The terminal's style buttons are colour swatches; show the same swatch
+ * above the label. */
+.globalmenu-layout-swatch {
+    width: 20px;
+    height: 20px;
+    min-width: 20px;
+    min-height: 20px;
+    border-radius: 10px;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.35);
+}
+
+.globalmenu-layout-swatch-follow {
+    background-gradient-direction: horizontal;
+    background-gradient-start: #ffffff;
+    background-gradient-end: #202020;
+}
+
+.globalmenu-layout-swatch-light {
+    background-color: #ffffff;
+}
+
+.globalmenu-layout-swatch-dark {
+    background-color: #202020;
+}
+
+.globalmenu-layout-swatch-checked {
+    box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.85);
+}
+
+.globalmenu-layout-button-disabled {
+    color: #8e8e8e;
+}
+
 /*
  * Recent Items: a quiet label for each group, with its entries indented under
  * it.  The theme's own :ltr/:rtl padding is more specific than a single class,

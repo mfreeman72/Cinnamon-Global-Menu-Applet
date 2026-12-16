@@ -17,7 +17,7 @@ actions.
 
 ## Requirements
 
-- Cinnamon 6.4 or 6.6, on an X11 session. Wayland is not supported: window ids
+- Cinnamon 6.4, 6.6 or 6.8 (tested on Linux Mint 27), on an X11 session. Wayland is not supported: window ids
   and focus tracking come from X11.
 - `appmenu-gtk3-module`, so that GTK3 applications publish the menu bar they
   keep inside the window. It is a package in the Linux Mint and Ubuntu
@@ -84,7 +84,6 @@ are:
 - GTK2 programs.
 - Programs with their own toolkit and programs that opt out of global menus.
 - Programs run as administrator.
-- GTK 3/4 header bars with menu buttons (requires an optional external module that cannot be distributed through the Cinnamon Spices site).
 
 ## Log messages
 

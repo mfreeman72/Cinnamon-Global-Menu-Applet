@@ -28,6 +28,51 @@ const OPTIONS_NAME = 'org.cinnamon.GlobalMenu';
 const OPTIONS_PATH = '/org/cinnamon/GlobalMenu';
 const OPTIONS_IFACE = 'org.cinnamon.GlobalMenu.Options';
 
+function makeDirectoryAsync(path, callback) {
+    const dir = Gio.File.new_for_path(path);
+    const parent = dir.get_parent();
+    const parentPath = parent ? parent.get_path() : null;
+    const make = () => {
+        try {
+            dir.make_directory_async(GLib.PRIORITY_DEFAULT, null,
+                (folder, res) => {
+                    try {
+                        folder.make_directory_finish(res);
+                    } catch (e) {
+                        // The directory is already there, or cannot be made.
+                    }
+                    callback();
+                });
+        } catch (e) {
+            callback();
+        }
+    };
+
+    if (parentPath && parentPath !== path)
+        makeDirectoryAsync(parentPath, make);
+    else
+        make();
+}
+
+function writeTextFile(path, text) {
+    makeDirectoryAsync(GLib.path_get_dirname(path), () => {
+        try {
+            Gio.File.new_for_path(path).replace_contents_async(
+                ByteArray.fromString(text), null, false,
+                Gio.FileCreateFlags.REPLACE_DESTINATION, null,
+                (file, res) => {
+                    try {
+                        file.replace_contents_finish(res);
+                    } catch (e) {
+                        // The cache is a convenience; the registry works without it.
+                    }
+                });
+        } catch (e) {
+            // The cache is a convenience; the registry works without it.
+        }
+    });
+}
+
 const INTERFACE_XML = `
 <node>
     <interface name="com.canonical.AppMenu.Registrar">
@@ -104,6 +149,7 @@ var Registrar = class Registrar {
         this._optionsObjectId = 0;
         this._optionsNameId = 0;
         this._saveId = 0;            // pending write of the registered menus
+        this._idleIds = new Set();   // pending lookup callbacks
     }
 
     /**
@@ -196,22 +242,11 @@ var Registrar = class Registrar {
 
     _saveEntries() {
         try {
-            const path = this._cachePath();
-            GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o755);
             const entries = [];
             for (const [xid, entry] of this._entries)
                 entries.push([xid, entry.busName, entry.path]);
 
-            Gio.File.new_for_path(path).replace_contents_async(
-                ByteArray.fromString(JSON.stringify(entries)), null, false,
-                Gio.FileCreateFlags.REPLACE_DESTINATION, null,
-                (file, res) => {
-                    try {
-                        file.replace_contents_finish(res);
-                    } catch (e) {
-                        // The cache is a convenience; the registry works without it.
-                    }
-                });
+            writeTextFile(this._cachePath(), JSON.stringify(entries));
         } catch (e) {
             // The cache is a convenience; the registry works without it.
         }
@@ -255,6 +290,9 @@ var Registrar = class Registrar {
     stop() {
         this._stopped = true;
         this._connectionWaiters = [];
+        for (const id of this._idleIds)
+            GLib.source_remove(id);
+        this._idleIds.clear();
         if (this._saveId) {
             GLib.source_remove(this._saveId);
             this._saveId = 0;
@@ -315,6 +353,8 @@ var Registrar = class Registrar {
      *   the window has no menu registered
      */
     lookup(xid, callback) {
+        if (this._stopped)
+            return;
         xid = xid >>> 0;
         if (!xid) {
             this._idle(callback, null, null);
@@ -339,15 +379,20 @@ var Registrar = class Registrar {
                 try {
                     [busName, path] = conn.call_finish(res).deep_unpack();
                 } catch (e) {
-                    if (!this._owner && e.matches(Gio.DBusError, Gio.DBusError.SERVICE_UNKNOWN)) {
+                    if (!this._owner && this._clientMode
+                            && e.matches(Gio.DBusError, Gio.DBusError.SERVICE_UNKNOWN)) {
                         // Nobody provides the registrar any more: take it over so
                         // the next application finds one, and answer this lookup.
+                        this._clientMode = false;
+                        this._ready = false;
+                        this._pending.push([xid, callback]);
                         this._becomeRegistrar();
-                        this.lookup(xid, callback);
                         return;
                     }
                     // Otherwise: no registrar, or no menu for this window.
                 }
+                if (this._stopped)
+                    return;
                 callback(busName, path);
             });
     }
@@ -428,14 +473,24 @@ var Registrar = class Registrar {
             }
         } catch (e) {
             global.log('Global Menu: options registry failed to handle ' + methodName + ': ' + e.message);
+            try {
+                invocation.return_dbus_error(OPTIONS_IFACE + '.Error', String(e));
+            } catch (ignored) {
+                // The invocation was already answered.
+            }
         }
     }
 
     _idle(callback, busName, path) {
-        GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-            callback(busName, path);
+        if (this._stopped)
+            return;
+        const id = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            this._idleIds.delete(id);
+            if (!this._stopped)
+                callback(busName, path);
             return GLib.SOURCE_REMOVE;
         });
+        this._idleIds.add(id);
     }
 
     _becomeClient() {

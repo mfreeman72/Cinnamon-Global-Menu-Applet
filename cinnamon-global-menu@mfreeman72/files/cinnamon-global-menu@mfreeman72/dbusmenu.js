@@ -72,6 +72,29 @@ function unwrapProperties(properties) {
     return result;
 }
 
+// Modifier names, as GTK writes them between angle brackets.
+const SHORTCUT_MODIFIERS = {
+    control: 'Primary', ctrl: 'Primary', primary: 'Primary',
+    shift: 'Shift',
+    alt: 'Alt', mod1: 'Alt',
+    super: 'Super', mod4: 'Super', meta: 'Super', win: 'Super',
+};
+
+// Keys whose character GTK spells with a name.  Chrome sends the Escape key
+// as the control character itself, and draws it as nothing at all if it is
+// taken as text (the Tools menu of Chrome, Shift+Esc).  The marks a keyboard
+// has but GTK does not name by their character are here too: without them,
+// "<Primary><Shift>," cannot be read at all, and the row shows the name of
+// the key that GTK uses instead of a shortcut.
+const SHORTCUT_KEY_NAMES = {
+    '+': 'plus', '-': 'minus', ' ': 'space',
+    ',': 'comma', '.': 'period', ';': 'semicolon', '/': 'slash',
+    '\\': 'backslash', '[': 'bracketleft', ']': 'bracketright',
+    '`': 'grave', '=': 'equal', '\'': 'apostrophe',
+    '\u0008': 'BackSpace', '\u0009': 'Tab', '\u000a': 'Return',
+    '\u000d': 'Return', '\u001b': 'Escape', '\u007f': 'Delete',
+};
+
 /**
  * shortcutAccel:
  * The shortcut of a dbusmenu item, as an accelerator GTK understands, or ''.
@@ -92,28 +115,6 @@ function shortcutAccel(shortcut) {
     if (!Array.isArray(chord) || !chord.length)
         return '';
 
-    // Modifier names, as GTK writes them between angle brackets.
-    const MODIFIERS = {
-        control: 'Primary', ctrl: 'Primary', primary: 'Primary',
-        shift: 'Shift',
-        alt: 'Alt', mod1: 'Alt',
-        super: 'Super', mod4: 'Super', meta: 'Super', win: 'Super',
-    };
-    // Keys whose character GTK spells with a name.  Chrome sends the Escape
-    // key as the control character itself, and draws it as nothing at all if
-    // it is taken as text (the Tools menu of Chrome, Shift+Esc).  The marks a
-    // keyboard has but GTK does not name by their character are here too:
-    // without them, "<Primary><Shift>," cannot be read at all, and the row
-    // shows the name of the key that GTK uses instead of a shortcut.
-    const KEY_NAMES = {
-        '+': 'plus', '-': 'minus', ' ': 'space',
-        ',': 'comma', '.': 'period', ';': 'semicolon', '/': 'slash',
-        '\\': 'backslash', '[': 'bracketleft', ']': 'bracketright',
-        '`': 'grave', '=': 'equal', '\'': 'apostrophe',
-        '\u0008': 'BackSpace', '\u0009': 'Tab', '\u000a': 'Return',
-        '\u000d': 'Return', '\u001b': 'Escape', '\u007f': 'Delete',
-    };
-
     const modifiers = [];
     let key = '';
 
@@ -123,7 +124,7 @@ function shortcutAccel(shortcut) {
 
         // A modifier can name the side of the keyboard it is on (Control_L).
         const name = part.replace(/_[LR]$/, '');
-        const modifier = MODIFIERS[name.toLowerCase()];
+        const modifier = SHORTCUT_MODIFIERS[name.toLowerCase()];
 
         if (modifier) {
             if (!modifiers.includes(modifier))
@@ -131,7 +132,7 @@ function shortcutAccel(shortcut) {
             continue;
         }
 
-        key = KEY_NAMES[name] || name;
+        key = SHORTCUT_KEY_NAMES[name] || name;
     }
 
     if (!key)

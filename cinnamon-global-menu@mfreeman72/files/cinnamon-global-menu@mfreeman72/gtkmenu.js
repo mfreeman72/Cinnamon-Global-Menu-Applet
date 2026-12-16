@@ -88,6 +88,8 @@ function themeIconName(names) {
 function displayLabel(label) {
     if (!label)
         return '';
+    if (label.indexOf('_') === -1)
+        return label;
     return label.replace(/__/g, '\u0000').replace(/_/g, '').replace(/\u0000/g, '_');
 }
 
@@ -125,7 +127,6 @@ var GtkMenuClient = class GtkMenuClient {
         this._nextId = 1;
         this._root = { children: [] };
 
-        this._subscriptions = [];   // subscription ids we asked for
         this._requested = new Set();
         this._signalIds = [];
         this._destroyed = false;
@@ -133,12 +134,69 @@ var GtkMenuClient = class GtkMenuClient {
         this._retryId = 0;
         this._retries = 0;
 
+        this._layout = null;       // button-row layout of a widget popover, or null
+        this._layoutPath = GtkMenuClient.layoutPathFor(menuPath);
+        this._layoutText = '';
+
         this._subscribe();
         this._request([0]);
+        this._fetchLayout();
+    }
+
+    static layoutPathFor(menuPath) {
+        const prefix = '/org/cinnamon/GlobalMenu/options/';
+        if (typeof menuPath !== 'string' || menuPath.indexOf(prefix) !== 0)
+            return null;
+        return '/org/cinnamon/GlobalMenu/layout/' + menuPath.slice(prefix.length);
     }
 
     getRoot() {
         return this._root;
+    }
+
+    get layout() {
+        return this._layout;
+    }
+
+    // The GTK4 Options module exports the button rows of a widget popover (a
+    // row of buttons inside the popover) next to the menu model.  An older
+    // module, or the GTK3 one, has no such object: the menus work as before.
+    _fetchLayout() {
+        if (this._destroyed || !this._layoutPath)
+            return;
+
+        Gio.DBus.session.call(
+            this._busName, this._layoutPath,
+            'org.cinnamon.GlobalMenu.Layout', 'GetLayout', null,
+            new GLib.VariantType('(s)'), Gio.DBusCallFlags.NONE, 500, null,
+            (conn, res) => {
+                if (this._destroyed)
+                    return;
+
+                let text = '';
+                try {
+                    [text] = conn.call_finish(res).deep_unpack();
+                } catch (e) {
+                    text = '';
+                }
+                text = text || '';
+                if (text === this._layoutText)
+                    return;
+
+                this._layoutText = text;
+                let parsed = null;
+                if (text) {
+                    try {
+                        parsed = JSON.parse(text);
+                    } catch (e) {
+                        parsed = null;
+                    }
+                }
+                this._layout = (parsed && parsed.version === 1
+                    && Array.isArray(parsed.groups)) ? parsed : null;
+                if (this._onChange)
+                    this._onChange();
+            });
     }
 
     aboutToShow() {
@@ -152,7 +210,7 @@ var GtkMenuClient = class GtkMenuClient {
      * items.  Only "clicked" means anything here.
      */
     sendEvent(id, event) {
-        if (event !== 'clicked')
+        if (this._destroyed || event !== 'clicked')
             return;
 
         const entry = this._entries.get(id);
@@ -204,6 +262,9 @@ var GtkMenuClient = class GtkMenuClient {
             this._busName, actionTarget.path, ACTIONS_IFACE, 'DescribeAll', null,
             new GLib.VariantType('(a{s(bgav)})'), Gio.DBusCallFlags.NONE, 500, null,
             (conn, res) => {
+                if (this._destroyed)
+                    return;
+
                 let actions = null;
                 try {
                     [actions] = conn.call_finish(res).deep_unpack();
@@ -379,17 +440,18 @@ var GtkMenuClient = class GtkMenuClient {
             return;
         this._models.clear();
         this._requested.clear();
-        this._subscriptions = [];
 
         // A new model can name new actions: LibreOffice makes a fresh action
         // group each time it builds a menu, so names read for the old model
         // would no longer match and every row would look like a heading.
         this._actionsLoaded = false;
+        this._actionInfo.clear();
         this._actionsRequested.clear();
         this._actionNames.clear();
         this._actionGroups.clear();
 
         this._request([0]);
+        this._fetchLayout();
     }
 
     // The menu model can appear a moment after the window does, so a failed
@@ -416,7 +478,6 @@ var GtkMenuClient = class GtkMenuClient {
             if (this._requested.has(id))
                 continue;
             this._requested.add(id);
-            this._subscriptions.push(id);
             fresh.push(id);
         }
 
@@ -532,6 +593,7 @@ var GtkMenuClient = class GtkMenuClient {
                 children.push({
                     type: 'submenu',
                     id: 0,
+                    action: attributes.action || '',
                     label: displayLabel(attributes.label),
                     visible: true,
                     enabled: attributes.enabled !== false,
@@ -550,6 +612,7 @@ var GtkMenuClient = class GtkMenuClient {
             children.push({
                 type: 'item',
                 id: this._register(attributes, raw),
+                action: attributes.action || '',
                 label: displayLabel(attributes.label),
                 visible: true,
                 enabled: attributes.enabled !== false

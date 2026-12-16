@@ -102,10 +102,12 @@ const HAMBURGER_MENUS = [
     { label: 'View', words: /\b(view|reload|refresh|full|screen|fullscreen|zoom|style|page|show|normal|layout|sidebar|toolbar|status|sort|columns|grid)\b/i },
 ];
 
-// The names a menu of the menu bar can have: the menus the applet builds for a
-// hamburger menu, and the Help menu it builds around the application's help.
-const MENU_BAR_NAMES = new Set(
-    HAMBURGER_MENUS.map(menu => menu.label.toLowerCase()).concat(['help']));
+// The names of menus a menu bar usually has, in the order they appear.
+// These stay before the application's own menus, and Help is always last
+// (see _orderMenus).
+const COMMON_MENU_NAMES = [
+    'file', 'edit', 'view', 'options', 'search', 'tools', 'window', 'playback',
+];
 
 // The parts of a path that name no program (see _nameFromArgv).
 const GENERIC_PATH_WORDS = new Set(['usr', 'lib', 'lib64', 'libexec', 'bin', 'sbin',
@@ -169,6 +171,8 @@ const NETWORK_SCHEMES = ['smb', 'sftp', 'ftp', 'ftps', 'nfs', 'dav', 'davs',
 function cleanLabel(label) {
     if (typeof label !== 'string')
         return '';
+    if (label.indexOf('_') === -1 && label.indexOf('&') === -1)
+        return label;
 
     return label
         .replace(/__/g, '\u0001')
@@ -335,7 +339,7 @@ function isLeafItem(item) {
  * entry is switched off), and drawing them puts an empty row in the menu.
  */
 function isBlankItem(item) {
-    if (!item || item.type === 'separator')
+    if (!item || item.type === 'separator' || item.type === 'buttonRow')
         return false;
 
     if (item.children && item.children.length)
@@ -518,6 +522,7 @@ const FALLBACK_ACTIONS = [
 ];
 
 const fallbackIconCache = new Map();
+const fallbackIconResult = new Map();
 
 /**
  * fallbackIconName:
@@ -531,6 +536,9 @@ function fallbackIconName(label) {
         .replace(/\u2026$|\.\.\.$/, '')
         .trim()
         .toLowerCase();
+
+    if (fallbackIconResult.has(key))
+        return fallbackIconResult.get(key);
 
     // The whole label names an action exactly, or - for the long labels
     // applications write - one of the actions it mentions.
@@ -556,11 +564,14 @@ function fallbackIconName(label) {
                 fallbackIconCache.set(name, usable);
             }
 
-            if (fallbackIconCache.get(name))
+            if (fallbackIconCache.get(name)) {
+                fallbackIconResult.set(key, name);
                 return name;
+            }
         }
     }
 
+    fallbackIconResult.set(key, '');
     return '';
 }
 
@@ -748,12 +759,12 @@ function hamburgerMenuLabel(item) {
  * The words of a window class that can name a program: "Free" and "desktop"
  * say nothing, "freebuff" names the desktop file.
  */
-function wmClassTokens(wmClass) {
-    const generic = new Set(['desktop', 'server', 'client', 'application',
-        'app', 'default', 'window', 'gtk', 'x11', 'xorg', 'electron', 'chromium']);
+const GENERIC_WM_CLASS_WORDS = new Set(['desktop', 'server', 'client', 'application',
+    'app', 'default', 'window', 'gtk', 'x11', 'xorg', 'electron', 'chromium']);
 
+function wmClassTokens(wmClass) {
     return (wmClass || '').toLowerCase().split(/[-_.]+/)
-        .filter(token => token.length >= 4 && !generic.has(token));
+        .filter(token => token.length >= 4 && !GENERIC_WM_CLASS_WORDS.has(token));
 }
 
 /**
@@ -804,7 +815,7 @@ var MenuClickManager = class MenuClickManager extends PopupMenu.PopupMenuManager
             this._closeMenu();
             if (owner && owner._syncButtonHover)
                 owner._syncButtonHover();
-            return false;
+            return Clutter.EVENT_PROPAGATE;
         }
 
         return super._onEventCapture(actor, event);
@@ -893,6 +904,58 @@ function isAppWindow(win) {
     return type === Meta.WindowType.NORMAL
         || type === Meta.WindowType.DIALOG
         || type === Meta.WindowType.MODAL_DIALOG;
+}
+
+/**
+ * writeTextFile:
+ * Write @text to @path without blocking the panel.
+ *
+ * The parent directory is made first if it is missing.  The data is a
+ * convenience only, so a failure is ignored.
+ */
+function makeDirectoryAsync(path, callback) {
+    const dir = Gio.File.new_for_path(path);
+    const parent = dir.get_parent();
+    const parentPath = parent ? parent.get_path() : null;
+    const make = () => {
+        try {
+            dir.make_directory_async(GLib.PRIORITY_DEFAULT, null,
+                (folder, res) => {
+                    try {
+                        folder.make_directory_finish(res);
+                    } catch (e) {
+                        // The directory is already there, or cannot be made.
+                    }
+                    callback();
+                });
+        } catch (e) {
+            callback();
+        }
+    };
+
+    if (parentPath && parentPath !== path)
+        makeDirectoryAsync(parentPath, make);
+    else
+        make();
+}
+
+function writeTextFile(path, text) {
+    makeDirectoryAsync(GLib.path_get_dirname(path), () => {
+        try {
+            Gio.File.new_for_path(path).replace_contents_async(
+                ByteArray.fromString(text), null, false,
+                Gio.FileCreateFlags.REPLACE_DESTINATION, null,
+                (file, res) => {
+                    try {
+                        file.replace_contents_finish(res);
+                    } catch (e) {
+                        // The file is a convenience; the menu works without it.
+                    }
+                });
+        } catch (e) {
+            // The file is a convenience; the menu works without it.
+        }
+    });
 }
 
 /**
@@ -1065,6 +1128,19 @@ var GlobalMenuPopup = class GlobalMenuPopup extends Applet.AppletPopupMenu {
             return GLib.SOURCE_REMOVE;
         });
     }
+
+    destroy() {
+        if (this._scrollSyncId) {
+            GLib.source_remove(this._scrollSyncId);
+            this._scrollSyncId = 0;
+        }
+        if (this._refillId) {
+            GLib.source_remove(this._refillId);
+            this._refillId = 0;
+        }
+        this._prepareOpen = null;
+        super.destroy();
+    }
 };
 
 var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
@@ -1136,13 +1212,6 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         this._desktopFallback = false; // the desktop's menus stand in for a window
         this._appMenuEmpty = true;
 
-        // The menus are built once the memory is read, so the first menu
-        // already has the shortcuts and the greyed rows of the last time.
-        this._loadMenuMemory(() => {
-            if (!this._removed)
-                this._onFocusChanged();
-        });
-
         this.settings = new Settings.AppletSettings(this, metadata.uuid, instanceId);
         this.settings.bind('show-app-name', 'showAppName', () => this._onAppMenuSettingChanged());
         this.settings.bind('bold-app-name', 'boldAppName', () => this._syncAppearance());
@@ -1154,10 +1223,12 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         this.settings.bind('system-menu-icon', 'systemMenuIcon', () => this._syncAppearance());
         this.settings.bind('software-manager-command', 'softwareManagerCommand', () => {});
         this.settings.bind('ignored-apps', 'ignoredApps', () => {
+            this._ignoredKeys = ignoreKeys(this.ignoredApps);
             this._writeIgnoredApps();
             this._onFocusChanged();
         });
         this.settings.bind('menu-click-mode', 'menuClickMode', () => {});
+        this._ignoredKeys = ignoreKeys(this.ignoredApps);
 
         // The GTK modules read the list from a file next to themselves; write
         // the current one now as well, so a stale list never survives a reload.
@@ -1169,6 +1240,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         this._registrar.start();
 
         // The size the icons get before the panel lays them out.
+        this._editing = global.settings.get_boolean('panel-edit-mode');
         this._syncIconSize();
 
         this._buildUI();
@@ -1177,6 +1249,13 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         this._focusId = global.display.connect('notify::focus-window', () => this._onFocusChanged());
         this._editModeId = global.settings.connect('changed::panel-edit-mode',
             () => this._onEditModeChanged());
+
+        // The menus are built once the memory is read, so the first menu
+        // already has the shortcuts and the greyed rows of the last time.
+        this._loadMenuMemory(() => {
+            if (!this._removed)
+                this._onFocusChanged();
+        });
     }
 
     // ---------------------------------------------------------------------
@@ -1308,25 +1387,6 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
     }
 
     /**
-     * _liftsQuitItem:
-     * Whether @item is left out of its menu for the Title menu's Quit.
-     *
-     * Quit and Exit are.  A Close entry is not: closing a window or a document
-     * is not quitting the program, so the Close stays where the application
-     * put it, next to the Title menu's Quit.  That holds for an application
-     * with no Quit of its own as well: Nemo keeps its Close and Close all
-     * windows rows, and its windows close from them, since the file manager
-     * gets no Quit to put beside them.
-     *
-     * A "Close all windows" row with Ctrl+Q quits the program itself
-     * (Document Viewer), so it is lifted like a Quit; the file manager's one
-     * is not lifted and keeps its place (see _leavesQuitRowOut).
-     */
-    _liftsQuitItem(item) {
-        return isQuitLikeItem(item);
-    }
-
-    /**
      * _leavesQuitRowOut:
      * Whether @item is left out of its menu here.
      *
@@ -1335,13 +1395,16 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
      * draws the desktop, which has to stay, so its Quit row is dropped instead
      * of moved.  A Close row that only counts as a Quit because of its
      * shortcut stays in the file manager's menu: the row belongs to the file
-     * manager, and nothing stands in for it.
+     * manager, and nothing stands in for it.  A Close that is not a Quit stays
+     * where the application put it.
      */
     _leavesQuitRowOut(item) {
+        if (!isQuitLikeItem(item))
+            return false;
         if (this._isFileManager())
             return isQuitItem(item);
 
-        return this._liftsQuitItem(item) && this._appMenuHasQuit;
+        return this._appMenuHasQuit;
     }
 
     /**
@@ -2366,9 +2429,15 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
     }
 
     _spawnCommandLine(command) {
-        // The command comes from the user's own setting.  Cinnamon splits it
-        // into an argument list, without a shell, and reports a failure.
-        Util.spawnCommandLine(command);
+        // The command comes from the user's own setting.  GLib splits it into
+        // an argument list, without a shell, and Util.spawn reports a failure.
+        try {
+            const [ok, argv] = GLib.shell_parse_argv(command);
+            if (ok && argv.length)
+                Util.spawn(argv);
+        } catch (e) {
+            // An incomplete command line does nothing.
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -2385,6 +2454,9 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         this._recentApps = [];
 
         Gio.File.new_for_path(this._recentAppsPath()).load_contents_async(null, (file, res) => {
+            if (this._removed)
+                return;
+
             let loaded = [];
             try {
                 const [, contents] = file.load_contents_finish(res);
@@ -2454,27 +2526,13 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         }
 
         try {
-            const path = this._recentAppsPath();
-            GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o755);
-            Gio.File.new_for_path(path).replace_contents_async(
-                ByteArray.fromString(JSON.stringify(this._recentApps)), null, false,
-                Gio.FileCreateFlags.REPLACE_DESTINATION, null,
-                (file, res) => {
-                    try {
-                        file.replace_contents_finish(res);
-                    } catch (e) {
-                        // The history is a convenience; the menu works without it.
-                    }
-                });
+            writeTextFile(this._recentAppsPath(), JSON.stringify(this._recentApps));
         } catch (e) {
             // The history is a convenience; the menu works without it.
         }
     }
 
     _syncAppearance() {
-        if (this._systemButton)
-            this._systemButton.visible = this.showSystemMenu;
-
         if (this._systemMenu && !this.showSystemMenu && this._systemMenu.isOpen)
             this._systemMenu.close(true);
 
@@ -2494,7 +2552,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
     }
 
     _syncVisibility() {
-        const editing = global.settings.get_boolean('panel-edit-mode');
+        const editing = this._editing;
 
         if (this._systemButton)
             this._systemButton.visible = this.showSystemMenu;
@@ -2515,7 +2573,8 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
     }
 
     _onEditModeChanged() {
-        if (global.settings.get_boolean('panel-edit-mode')) {
+        this._editing = global.settings.get_boolean('panel-edit-mode');
+        if (this._editing) {
             this._closeAllMenus();
             this._syncVisibility();
         } else {
@@ -2537,7 +2596,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
      * the other applets and can be dragged to another place on the panel.
      */
     _syncButtonsReactive() {
-        const editing = global.settings.get_boolean('panel-edit-mode');
+        const editing = this._editing;
         const reactive = !this._inactive && !editing;
 
         if (this._appButton)
@@ -2568,15 +2627,6 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
     }
 
     /**
-     * _menuButtons:
-     * Every button that opens a menu of the applet, in panel order.
-     */
-    _menuButtons() {
-        return [this._systemButton, this._appButton, ...this._buttons]
-            .filter(button => button);
-    }
-
-    /**
      * _isMenuButton:
      * Whether @actor is one of the applet's buttons, or sits inside one.
      */
@@ -2584,8 +2634,16 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         if (!actor)
             return false;
 
-        return this._menuButtons().some(button => !button.is_finalized()
-            && (button === actor || button.contains(actor)));
+        const matches = button => button && !button.is_finalized()
+            && (button === actor || button.contains(actor));
+
+        if (matches(this._systemButton) || matches(this._appButton))
+            return true;
+        for (const button of this._buttons) {
+            if (matches(button))
+                return true;
+        }
+        return false;
     }
 
     /**
@@ -3183,8 +3241,8 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
      * in the settings and keeps its menus to itself.
      */
     _appIsIgnored(win) {
-        const keys = ignoreKeys(this.ignoredApps);
-        if (!keys.size || !win)
+        const keys = this._ignoredKeys;
+        if (!keys || !keys.size || !win)
             return false;
 
         const app = this._appOf(win);
@@ -3235,19 +3293,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
                     names.push(name);
             }
 
-            GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o755);
-            const data = names.length ? names.join('\n') + '\n' : '';
-            Gio.File.new_for_path(path).replace_contents_async(
-                ByteArray.fromString(data), null, false,
-                Gio.FileCreateFlags.REPLACE_DESTINATION, null,
-                (file, res) => {
-                    try {
-                        file.replace_contents_finish(res);
-                    } catch (e) {
-                        // Only the modules read the file; without it they keep
-                        // showing menus.
-                    }
-                });
+            writeTextFile(path, names.length ? names.join('\n') + '\n' : '');
         } catch (e) {
             // Only the modules read the file; without it they keep showing menus.
         }
@@ -3942,6 +3988,8 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         this._syncPreferences(allMenus);
         this._syncQuitItem(allMenus);
         allMenus = this._categorizeHamburgerMenu(allMenus);
+        allMenus = this._applyButtonLayouts(allMenus);
+        allMenus = this._orderMenus(allMenus);
 
         // Menus whose only entries stay out of the menu (About lives in the
         // application menu, Quit there as well) would open empty.
@@ -4002,7 +4050,8 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
 
         // Applications that push an unchanged tree would otherwise make the
         // panel rebuild its menus, which closes whichever menu is open.
-        const signature = this._treeSignature(items);
+        const itemSignatures = items.map(item => this._itemSignature(item));
+        const signature = itemSignatures.join('\u0003');
         if (signature === this._menuSignature && items.length === this._menus.length) {
             this._menusClient = this._client;
             this._syncVisibility();
@@ -4025,7 +4074,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
             if (label)
                 label.set_text(cleanLabel(items[i].label));
             setClient(items[i], this._client);
-            this._queuePopulate(items[i], this._menus[i], i);
+            this._queuePopulate(items[i], this._menus[i], i, itemSignatures[i]);
         }
         this._syncVisibility();
         this._scheduleWarm();
@@ -4040,11 +4089,12 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
      * reports a change every time a command becomes available would otherwise
      * have every row of every menu built again for it.
      */
-    _queuePopulate(item, menu, index) {
+    _queuePopulate(item, menu, index, signature) {
         // The entry this menu belongs to, for the build ahead of opening.
         menu._barItem = item;
 
-        const signature = this._itemSignature(item);
+        if (signature === undefined)
+            signature = this._itemSignature(item);
         if (signature === this._menuSignatures[index] && menu._prepareOpen === null)
             return;
 
@@ -4163,7 +4213,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
                 return;
             }
 
-            const signature = this._itemSignature(item);
+            const signature = this._menuSignatures[index] || this._itemSignature(item);
             if (signature === menu._warmSignature && menu._prepareOpen === null) {
                 this._warmIndex++;
                 continue;
@@ -4411,18 +4461,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
                 out[app] = rows;
             }
 
-            const path = this._menuMemoryPath();
-            GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o755);
-            Gio.File.new_for_path(path).replace_contents_async(
-                ByteArray.fromString(JSON.stringify(out)), null, false,
-                Gio.FileCreateFlags.REPLACE_DESTINATION, null,
-                (file, res) => {
-                    try {
-                        file.replace_contents_finish(res);
-                    } catch (e) {
-                        // The memory is a help only; the menus work without it.
-                    }
-                });
+            writeTextFile(this._menuMemoryPath(), JSON.stringify(out));
         } catch (e) {
             // The memory is a help only; the menus work without it.
         }
@@ -4501,6 +4540,11 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
                 continue;
             if (child.type === 'separator')
                 continue;
+            if (child.type === 'buttonRow') {
+                if (child.buttons && child.buttons.length > 0)
+                    return true;
+                continue;
+            }
 
             // Entries that move to the application menu are left out of the
             // menu they were in, but only at the top level: the same label
@@ -4653,15 +4697,11 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         // exports beside its hamburger (Celluloid keeps its Open entries in
         // one).  Such a menu - File, Edit, View, Playback or Help - takes the
         // rows of its own kind, so File does not stand twice on the bar.
-        // Anything else means these are real menus, which are left as they are.
+        // Other menus the application exports stay beside it; _orderMenus puts
+        // them after the common menus and before Help.
         const index = items.findIndex(item => item.type === 'submenu'
             && /^options$/i.test(cleanLabel(item.label || '')));
         if (index === -1)
-            return items;
-
-        const foreign = items.some((item, i) => i !== index && item.type !== 'separator'
-            && !MENU_BAR_NAMES.has(cleanLabel(item.label || '').toLowerCase()));
-        if (foreign)
             return items;
 
         const host = items[index];
@@ -4761,6 +4801,49 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
     }
 
     /**
+     * _orderMenus:
+     * Put the common menus first, in their usual order, then the application's
+     * other menus, and Help last, for a converted header bar menu button.
+     *
+     * An application that exports its own menu bar keeps its own menu order.
+     * A converted menu for something else - an application's own Tabs or
+     * Profiles menu - follows the common menus, also in its own order, and Help
+     * stays at the end of the bar.  A common menu keeps its place within its own
+     * name.
+     */
+    _orderMenus(items) {
+        if (!this._menuIsOptions)
+            return items;
+
+        const common = [];
+        const other = [];
+        const help = [];
+        const known = new Map();
+
+        for (const item of items) {
+            const label = item.type === 'submenu'
+                ? cleanLabel(item.label || '').trim().toLowerCase() : '';
+
+            if (label === 'help') {
+                help.push(item);
+            } else if (COMMON_MENU_NAMES.indexOf(label) !== -1) {
+                if (!known.has(label))
+                    known.set(label, []);
+                known.get(label).push(item);
+            } else {
+                other.push(item);
+            }
+        }
+
+        for (const name of COMMON_MENU_NAMES) {
+            for (const item of known.get(name) || [])
+                common.push(item);
+        }
+
+        return common.concat(other, help);
+    }
+
+    /**
      * _submenuItem:
      * A menu of the bar the panel builds itself (File, Edit, View, Help).
      */
@@ -4798,6 +4881,263 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
             });
 
         return this._trimSeparators(kept.concat(rows));
+    }
+
+    /**
+     * _applyButtonLayouts:
+     * Put the button rows of a widget popover into the menus, and take their
+     * ordinary rows out.
+     *
+     * The GTK4 Options module reads a row of buttons inside a popover (as Linux
+     * Mint 27's terminal has) and publishes it next to the menu model.  Each
+     * button names the action of its ordinary row; here the row is taken out of
+     * its menu and the buttons are put at the top of the menu their names
+     * choose, with the same keyword rules as a hamburger menu.
+     */
+    _applyButtonLayouts(allMenus) {
+        const layout = this._client ? this._client.layout : null;
+        if (!layout || !Array.isArray(layout.groups) || layout.groups.length === 0)
+            return allMenus;
+
+        const byAction = new Map();
+        const collect = entries => {
+            for (const item of entries) {
+                if (item.children && item.children.length)
+                    collect(item.children);
+                else if (item.action)
+                    byAction.set(item.action, item);
+            }
+        };
+        for (const menu of allMenus)
+            collect(menu.children || []);
+
+        const nodesByTarget = new Map();
+        const wanted = new Set();
+
+        for (const group of layout.groups) {
+            const buttons = [];
+
+            for (const raw of (group.buttons || [])) {
+                const item = raw && raw.action ? byAction.get(raw.action) : null;
+                if (!item || wanted.has(item))
+                    continue;
+                if (item.__about || item.__settings || this._leavesQuitRowOut(item))
+                    continue;
+
+                const button = {
+                    label: raw.label || item.label || '',
+                    tooltip: raw.tooltip || '',
+                    name: raw.name || '',
+                    icon: item.iconName || raw.icon || '',
+                    classes: Array.isArray(raw.classes) ? raw.classes : [],
+                    enabled: raw.enabled !== false && item.enabled !== false,
+                    toggle: item.toggleType === 'checkmark' || item.toggleType === 'radio',
+                    checked: !!item.toggleState,
+                    item: item,
+                };
+
+                if (!button.label && !button.tooltip && !button.icon
+                        && cleanLabel(button.name).trim() === '')
+                    continue;
+
+                buttons.push(button);
+                wanted.add(item);
+            }
+
+            if (buttons.length === 0)
+                continue;
+
+            const target = this._buttonRowMenuLabel(buttons);
+            if (!nodesByTarget.has(target))
+                nodesByTarget.set(target, []);
+            nodesByTarget.get(target).push({
+                type: 'buttonRow',
+                id: 0,
+                label: '',
+                visible: true,
+                enabled: true,
+                childrenDisplay: 'none',
+                children: [],
+                buttons: buttons,
+            });
+        }
+
+        if (wanted.size === 0)
+            return allMenus;
+
+        // The client's tree stays as it is: menus that lose a row are copied,
+        // as the hamburger split does.
+        const strip = entries => {
+            let changed = false;
+            const kept = [];
+
+            for (const item of entries) {
+                if (wanted.has(item)) {
+                    changed = true;
+                    continue;
+                }
+                if (item.children && item.children.length) {
+                    const children = strip(item.children);
+                    if (children !== item.children) {
+                        kept.push(copyMenuItem(item, children));
+                        changed = true;
+                        continue;
+                    }
+                }
+                kept.push(item);
+            }
+
+            return changed ? kept : entries;
+        };
+
+        let menus = allMenus.map(menu => {
+            if (!menu.children || !menu.children.length)
+                return menu;
+            const children = strip(menu.children);
+            return children === menu.children ? menu : copyMenuItem(menu, children);
+        });
+
+        for (const [target, nodes] of nodesByTarget) {
+            const at = menus.findIndex(item => item.type === 'submenu'
+                && cleanLabel(item.label || '').toLowerCase() === target.toLowerCase());
+            if (at !== -1) {
+                menus[at] = copyMenuItem(menus[at], nodes.concat(menus[at].children || []));
+                continue;
+            }
+
+            const created = this._submenuItem(target, nodes);
+            let pos = menus.findIndex(item => item.type === 'submenu'
+                && /^options$/i.test(cleanLabel(item.label || '')));
+            if (pos === -1)
+                pos = menus.length;
+            menus.splice(pos, 0, created);
+        }
+
+        return menus;
+    }
+
+    /**
+     * _buttonRowMenuLabel:
+     * The menu a button row belongs in, from the words in its button names.
+     */
+    _buttonRowMenuLabel(buttons) {
+        for (const button of buttons) {
+            const texts = [
+                button.label,
+                button.tooltip,
+                (button.name || '').replace(/^(app|win)\./, '').replace(/[._-]+/g, ' '),
+            ];
+
+            for (const text of texts) {
+                const label = cleanLabel(text || '').trim();
+                if (!label)
+                    continue;
+                if (isHelpItem({ label: label })
+                        || isHelpContentItem({ label: label }, true))
+                    return 'Help';
+                const menu = hamburgerMenuLabel({ label: label });
+                if (menu)
+                    return menu;
+            }
+        }
+        return 'Options';
+    }
+
+    /**
+     * _createButtonRowItem:
+     * A row of buttons inside a menu, as the application's popover shows it.
+     */
+    _createButtonRowItem(item) {
+        const row = new PopupMenu.PopupBaseMenuItem({
+            reactive: false,
+            activate: false,
+            style_class: 'globalmenu-button-row-item',
+        });
+        const box = new St.BoxLayout({
+            style_class: 'globalmenu-button-row',
+            reactive: false,
+            x_expand: true,
+        });
+        row.addActor(box, { span: -1, expand: true });
+
+        // The row is not a clickable menu entry, but a non-reactive container
+        // gets the theme's insensitive gray text color.  Keep it reactive so
+        // the buttons inherit the normal menu text color, and skip hover and
+        // keyboard focus on the row itself.
+        row.actor.reactive = true;
+        row.actor.track_hover = false;
+        row.actor.can_focus = false;
+
+        for (const button of (item.buttons || [])) {
+            setClient(button.item, this._client);
+
+            const text = cleanLabel(button.label || button.tooltip || '');
+            const enabled = button.enabled !== false;
+            const btn = new St.Button({
+                style_class: 'globalmenu-layout-button',
+                reactive: enabled,
+                can_focus: enabled,
+                x_expand: true,
+            });
+            if (!enabled) {
+                btn.add_style_class_name('globalmenu-layout-button-disabled');
+                btn.can_focus = false;
+            }
+            if (button.toggle)
+                btn.checked = !!button.checked;
+
+            const content = new St.BoxLayout({
+                style_class: 'globalmenu-layout-button-content',
+                reactive: false,
+                vertical: true,
+            });
+            const classes = Array.isArray(button.classes) ? button.classes : [];
+            const swatch = classes.includes('theme-selector')
+                ? ['follow', 'light', 'dark'].find(name => classes.includes(name))
+                : null;
+            if (swatch) {
+                const swatchActor = new St.Widget({
+                    style_class: 'globalmenu-layout-swatch '
+                        + `globalmenu-layout-swatch-${swatch}`
+                        + (button.checked ? ' globalmenu-layout-swatch-checked' : ''),
+                    reactive: false,
+                });
+                content.add(swatchActor, { x_fill: false, x_align: St.Align.MIDDLE });
+            } else if (button.icon) {
+                const icon = new St.Icon({
+                    icon_name: button.icon,
+                    style_class: 'popup-menu-icon globalmenu-layout-button-icon',
+                });
+                content.add(icon, { x_fill: false, x_align: St.Align.MIDDLE });
+            }
+            if (text) {
+                const label = new St.Label({
+                    text: text,
+                    style_class: 'globalmenu-layout-button-label',
+                });
+                content.add(label, { x_fill: false, x_align: St.Align.MIDDLE });
+            }
+
+            if (typeof btn.set_child === 'function')
+                btn.set_child(content);
+            else
+                btn.child = content;
+
+            btn.connect('clicked', () => {
+                if (!this._client || button.item.__client !== this._client)
+                    return;
+                this._activateItem(button.item);
+                for (const menu of this._menus) {
+                    if (menu.isOpen) {
+                        menu.close(true);
+                        break;
+                    }
+                }
+            });
+            box.add(btn, { x_fill: true });
+        }
+
+        return row;
     }
 
     /**
@@ -5031,6 +5371,11 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
     _itemSignature(item) {
         if (item.type === 'separator')
             return '-';
+        if (item.type === 'buttonRow') {
+            return 'B' + (item.buttons || []).map(button => [button.label,
+                button.tooltip, button.icon || '', button.enabled ? 1 : 0,
+                button.checked ? 1 : 0, button.item ? (button.item.id || '') : ''].join('\u0001')).join('\u0002');
+        }
 
         return [item.label, item.type, item.enabled ? 1 : 0, item.toggleState ? 1 : 0,
             item.accel || '', item.iconKey || item.iconName || this._entryIconName(item),
@@ -5124,6 +5469,9 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         if (live && memory)
             this._rememberRow(memory, rowPath, item, true);
 
+        if (item.type === 'buttonRow')
+            return this._createButtonRowItem(item);
+
         if (item.childrenDisplay === 'section') {
             const section = new PopupMenu.PopupMenuSection();
             this._populate(item, section, nested, iconColumn, memory, rowPath, live);
@@ -5193,7 +5541,7 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
      */
     _usesIconColumn(menu) {
         return (menu.children || []).some(child => {
-            if (!child.visible || child.type === 'separator')
+            if (!child.visible || child.type === 'separator' || child.type === 'buttonRow')
                 return false;
 
             return child.toggleType === 'checkmark' || child.toggleType === 'radio'
@@ -5707,6 +6055,14 @@ var GlobalMenuApplet = class GlobalMenuApplet extends Applet.Applet {
         this._lookupToken++;
         this._cancelStartupRetry();
         this._cancelRetries();
+        if (this._updateId) {
+            GLib.source_remove(this._updateId);
+            this._updateId = 0;
+        }
+        if (this._warmId) {
+            GLib.source_remove(this._warmId);
+            this._warmId = 0;
+        }
         if (this._actionWatchId) {
             GLib.source_remove(this._actionWatchId);
             this._actionWatchId = 0;
