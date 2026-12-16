@@ -80,7 +80,7 @@ Some programs cannot show their menus in the panel, and keep them where they
 are:
 
 - Applications that keep their menus in a header bar button, such as many GNOME
-  and libadwaita programs. Those menus live inside the application process. There are C modules available in my repository that resolve this, but cannot be distributed or linked to through Cinnamon Spices.
+  and libadwaita programs. Those menus live inside the application process. There are C modules available in my Github repository that resolve this, but cannot be distributed or linked to through Cinnamon Spices.
 - GTK2 programs.
 - Programs with their own toolkit and programs that opt out of global menus.
 - Programs run as administrator.
